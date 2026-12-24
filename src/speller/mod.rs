@@ -24,14 +24,40 @@ use crate::tokenizer::case_handling::{
     starts_upper_case, upper_case, upper_first, word_variants,
 };
 use crate::transducer::Transducer;
-use crate::transducer::alphabet::TransducerAlphabet;
+use crate::transducer::reading::Reading;
 use crate::types::{FlagDiacriticOperation, SymbolNumber, Weight};
+use crate::util::normal::nfc;
 
 pub mod error;
 pub mod suggestion;
 
 mod subset;
 mod worker;
+
+/// `text` in lower case and composed: equal for two spellings of one word that
+/// differ in their letters' case or in Unicode's form for them.
+fn folded(text: &str) -> String {
+    nfc(&text.to_lowercase()).into_owned()
+}
+
+/// `suggestion`, which is composed, with each letter that `typed` has too as
+/// it was typed there: a letter and its mark typed apart come back apart. What
+/// is `typed` to Unicode is `typed` to the byte, so no suggestion can look like
+/// the typed word and differ from it.
+fn as_typed(suggestion: &str, typed: &str) -> SmolStr {
+    if nfc(typed) == suggestion {
+        return typed.into();
+    }
+    let typed: Vec<_> = Graphemes::new(typed)
+        .map(|letter| (nfc(letter), letter))
+        .collect();
+    Graphemes::new(suggestion)
+        .map(|letter| {
+            (typed.iter().find(|(composed, _)| composed == letter))
+                .map_or(letter, |(_, as_is)| as_is)
+        })
+        .collect()
+}
 
 /// Calculate Damerau-Levenshtein distance between pre-split grapheme slices.
 ///
@@ -117,7 +143,9 @@ fn compute_reweight_penalties(
         };
     };
 
-    let sugg_lower_str = sugg_value.to_lowercase();
+    // The search hands over what the lexicon wrote, in any form.
+    let sugg_value = &*nfc(sugg_value);
+    let sugg_lower_str = folded(sugg_value);
     let sugg_lower: Vec<&str> = Graphemes::new(&sugg_lower_str).collect();
 
     let is_short = input_lower.len() <= 2 && sugg_lower.len() <= 2;
@@ -361,7 +389,7 @@ fn compute_reweight_penalties(
     // carries the start penalty (#65) — but only when the case-folded
     // comparison found no real start edit, to avoid double counting.
     let first_letter_case_change = match (input_first, Graphemes::new(sugg_value).next()) {
-        (Some(a), Some(b)) => a != b && a.to_lowercase() == b.to_lowercase(),
+        (Some(a), Some(b)) => a != b && folded(a) == folded(b),
         _ => false,
     };
     let start_dist = if first_letter_case_change && start_dist == 0 {
@@ -468,7 +496,7 @@ impl ReweightContext {
         mutation: CaseMutation,
         reweight: Option<&ReweightingConfig>,
     ) -> Self {
-        let lower = original_input.to_lowercase();
+        let lower = folded(original_input);
         ReweightContext {
             input_lower: Graphemes::new(&lower).map(SmolStr::from).collect(),
             input_first: Graphemes::new(original_input).next().map(SmolStr::from),
@@ -589,7 +617,7 @@ fn apply_weight_limits(out: &mut Vec<Suggestion>, config: &SpellerConfig, input_
         let under_ceiling = config.max_weight.is_none_or(|max| s.weight() <= max);
         let within_beam = beam_threshold.is_none_or(|threshold| s.weight() <= threshold);
 
-        under_ceiling && (within_beam || s.value().to_lowercase() == input_lower)
+        under_ceiling && (within_beam || folded(s.value()) == input_lower)
     });
 }
 
@@ -1124,6 +1152,9 @@ pub trait Speller {
     fn is_correct_with_config(self: Arc<Self>, word: &str, config: &SpellerConfig) -> bool;
 
     /// Generate suggestions or analyses for a word.
+    ///
+    /// Suggestions are composed (NFC), but for the letters that are in `word`:
+    /// those are as they are there.
     #[must_use]
     fn suggest(self: Arc<Self>, word: &str) -> Vec<Suggestion>;
 
@@ -1258,9 +1289,9 @@ where
             config
         );
         for word in std::iter::once(word.into()).chain(words.into_iter()) {
-            let worker = SpellerWorker::new_lexicon_input(
+            let worker = SpellerWorker::new(
                 self.clone(),
-                self.to_input_vec_lexicon(&word),
+                self.read(&word),
                 config,
                 OutputMode::WithoutTags,
             );
@@ -1296,12 +1327,8 @@ where
             return vec![];
         }
 
-        let worker = SpellerWorker::new_lexicon_input(
-            self.clone(),
-            self.to_input_vec_lexicon(word),
-            config,
-            OutputMode::WithTags,
-        );
+        let worker =
+            SpellerWorker::new(self.clone(), self.read(word), config, OutputMode::WithTags);
 
         tracing::trace!("Beginning analyze_input with config");
         worker.analyze()
@@ -1332,9 +1359,9 @@ where
             verbose: false,
             ..config.clone()
         };
-        let worker = SpellerWorker::new_lexicon_input(
+        let worker = SpellerWorker::new(
             self.clone(),
-            self.to_input_vec_lexicon(word),
+            self.read(word),
             &non_verbose_config,
             OutputMode::WithoutTags,
         );
@@ -1494,6 +1521,8 @@ where
     mutator: T,
     lexicon: U,
     alphabet_translator: Vec<SymbolNumber>,
+    /// The error model's symbol for each lexicon symbol.
+    mutator_of: Vec<SymbolNumber>,
     unknown_output_domain: Vec<SymbolNumber>,
     /// The upper-case counterpart of each lexicon symbol that is a lower-case
     /// letter, where the lexicon has one.
@@ -1548,6 +1577,11 @@ where
         let alphabet_translator = lexicon.alphabet_mut().create_translator_from(&mutator);
         let unknown_output_domain = build_unknown_output_domain(&lexicon, &alphabet_translator);
         let (upper_of, lower_of) = build_case_maps(&lexicon);
+        let own = mutator.alphabet();
+        let unknown = own.unknown().unwrap_or(SymbolNumber::ZERO);
+        let mutator_of = (lexicon.alphabet().key_table().iter())
+            .map(|text| own.string_to_symbol().get(text).copied().unwrap_or(unknown))
+            .collect();
         let operations = lexicon.alphabet().operations();
         let mut flag_operations = vec![
             None;
@@ -1565,6 +1599,7 @@ where
             mutator,
             lexicon,
             alphabet_translator,
+            mutator_of,
             unknown_output_domain,
             upper_of,
             lower_of,
@@ -1662,6 +1697,10 @@ where
             return vec![];
         }
 
+        // Compared and merged composed, whichever form the word was typed in
+        // and the lexicon has.
+        let typed = word;
+        let word = &*nfc(typed);
         let case = word_variants(word);
         let mutation = case.mutation;
 
@@ -1680,7 +1719,7 @@ where
         if config.recase && mode == OutputMode::WithoutTags && is_all_lower(word) {
             let candidates = self.clone().case_suggestions(word, config);
             if !candidates.is_empty() {
-                merge_extra_suggestions(&mut out, candidates, config, &word.to_lowercase());
+                merge_extra_suggestions(&mut out, candidates, config, &folded(word));
             }
         }
 
@@ -1695,7 +1734,7 @@ where
                 .clone()
                 .boundary_suggestions(word, boundary_weight, config);
             if !candidates.is_empty() {
-                merge_extra_suggestions(&mut out, candidates, config, &word.to_lowercase());
+                merge_extra_suggestions(&mut out, candidates, config, &folded(word));
             }
         }
 
@@ -1705,7 +1744,13 @@ where
         {
             let splits = self.word_split_suggestions(word, mutation, split_weight, config);
             if !splits.is_empty() {
-                merge_extra_suggestions(&mut out, splits, config, &word.to_lowercase());
+                merge_extra_suggestions(&mut out, splits, config, &folded(word));
+            }
+        }
+
+        if mode == OutputMode::WithoutTags && word != typed {
+            for suggestion in &mut out {
+                suggestion.value = as_typed(&suggestion.value, typed);
             }
         }
 
@@ -1719,7 +1764,7 @@ where
     /// to contain Unicode case arcs. The normal positional reweighting prices
     /// the case change, so they remain comparable with searched suggestions.
     fn case_suggestions(self: Arc<Self>, word: &str, config: &SpellerConfig) -> Vec<Suggestion> {
-        let input_lower_str = word.to_lowercase();
+        let input_lower_str = folded(word);
         let input_lower: Vec<&str> = Graphemes::new(&input_lower_str).collect();
         let input_first = Graphemes::new(word).next();
         let mut dl_buf = Vec::new();
@@ -1780,7 +1825,7 @@ where
         config: &SpellerConfig,
     ) -> Vec<Suggestion> {
         let mutation = word_variants(word).mutation;
-        let input_lower_str = word.to_lowercase();
+        let input_lower_str = folded(word);
         let input_lower: Vec<&str> = Graphemes::new(&input_lower_str).collect();
         let input_first = Graphemes::new(word).next();
         let mut dl_buf = Vec::new();
@@ -1953,9 +1998,9 @@ where
             // `word_variants` echoes a lower-case input back at itself.
             .chain(variants.into_iter().filter(|w| w.as_str() != word))
             .filter_map(|variant| {
-                let worker = SpellerWorker::new_lexicon_input(
+                let worker = SpellerWorker::new(
                     self.clone(),
-                    self.to_input_vec_lexicon(&variant),
+                    self.read(&variant),
                     config,
                     OutputMode::WithoutTags,
                 );
@@ -1972,9 +2017,9 @@ where
         word: &str,
         config: &SpellerConfig,
     ) -> Vec<(SmolStr, Weight)> {
-        SpellerWorker::new_lexicon_input(
+        SpellerWorker::new(
             self.clone(),
-            self.to_input_vec_lexicon(word),
+            self.read(word),
             config,
             OutputMode::WithoutTags,
         )
@@ -1983,9 +2028,9 @@ where
 
     /// The cheapest lexicon-only path accepting `word` exactly as written.
     fn exact_lexicon_weight(self: Arc<Self>, word: &str, config: &SpellerConfig) -> Option<Weight> {
-        let worker = SpellerWorker::new_lexicon_input(
+        let worker = SpellerWorker::new(
             self.clone(),
-            self.to_input_vec_lexicon(word),
+            self.read(word),
             config,
             OutputMode::WithoutTags,
         );
@@ -2032,33 +2077,29 @@ where
         &self.unknown_output_domain
     }
 
-    /// Convert input word to a symbol vector keyed by the **mutator** alphabet,
-    /// a symbol for each one of [`Self::to_input_vec_lexicon`].
-    fn to_input_vec(&self, word: &str) -> Vec<SymbolNumber> {
-        tracing::trace!("to_input_vec: {}", word);
-        self.symbols_in(self.mutator().alphabet(), word)
+    /// The error model's symbol for lexicon symbol `symbol`: its unknown one
+    /// where it has none.
+    #[inline(always)]
+    fn mutator_of(&self, symbol: SymbolNumber) -> SymbolNumber {
+        self.mutator_of[symbol.0 as usize]
     }
 
-    /// Convert input word to a symbol vector keyed by the **lexicon** alphabet.
+    /// Every way the lexicon spells `word`, whichever of Unicode's forms its
+    /// letters are in. The lexicon says what the symbols are for the error
+    /// model too, so that the search can walk both over one place in the word.
     ///
-    /// Used for lexicon-only operations (`is_correct`, `analyze_input`,
-    /// `get_lexicon_weight`). Using the mutator alphabet here would collapse any
-    /// character that is in the lexicon but not in the error model to UNKNOWN,
-    /// causing valid words to be rejected when the two alphabets diverge.
-    fn to_input_vec_lexicon(&self, word: &str) -> Vec<SymbolNumber> {
-        tracing::trace!("to_input_vec_lexicon: {}", word);
-        self.symbols_in(self.lexicon().alphabet(), word)
-    }
-
-    /// The symbols `alphabet` has for the pieces of `word`. The lexicon says
-    /// what the pieces are whichever alphabet they are looked up in, so that
-    /// the search can walk both models over one position in the word.
-    fn symbols_in(&self, alphabet: &TransducerAlphabet, word: &str) -> Vec<SymbolNumber> {
-        let string_to_symbol = alphabet.string_to_symbol();
-        let unknown = alphabet.unknown().unwrap_or(SymbolNumber::ZERO);
-        (self.lexicon().alphabet().split_word(word).into_iter())
-            .map(|piece| string_to_symbol.get(piece).copied().unwrap_or(unknown))
-            .collect()
+    /// A letter the lexicon does not have is the symbol it was given for the
+    /// error model's, or else the lexicon's unknown one.
+    fn read(&self, word: &str) -> Reading {
+        tracing::trace!("reading: {}", word);
+        let alphabet = self.lexicon().alphabet();
+        alphabet.letters().read(word, |letter| {
+            let known = self.mutator().alphabet().letters().symbol(letter);
+            Some(match known {
+                Some(symbol) => self.alphabet_translator[symbol.0 as usize],
+                None => alphabet.unknown().unwrap_or(SymbolNumber::ZERO),
+            })
+        })
     }
 
     fn suggest_case(
@@ -2090,7 +2131,7 @@ where
             None
         };
 
-        let input_lower_str = original_input.to_lowercase();
+        let input_lower_str = folded(&original_input);
         let input_lower: Vec<&str> = Graphemes::new(&input_lower_str).collect();
         let input_first: Option<&str> = Graphemes::new(original_input.as_str()).next();
         let mut dl_buf: Vec<usize> = Vec::new();
@@ -2102,14 +2143,8 @@ where
             std::iter::once(&original_input).chain(words.iter().filter(|w| **w != original_input))
         {
             tracing::trace!("suggesting for word {}", word);
-            let worker = SpellerWorker::new_mutator_input(
-                self.clone(),
-                self.to_input_vec(&word),
-                self.to_input_vec_lexicon(&word),
-                config,
-                output_mode,
-            )
-            .with_reweight_ctx(reweight_ctx.clone());
+            let worker = SpellerWorker::new(self.clone(), self.read(&word), config, output_mode)
+                .with_reweight_ctx(reweight_ctx.clone());
             let suggestions = worker.suggest();
 
             match mode {
@@ -2230,14 +2265,9 @@ where
         if mode == CaseMode::FirstResults {
             let lower = lower_case(&original_input);
             if lower.as_str() != original_input.as_str() {
-                let worker = SpellerWorker::new_mutator_input(
-                    self.clone(),
-                    self.to_input_vec(&lower),
-                    self.to_input_vec_lexicon(&lower),
-                    config,
-                    output_mode,
-                )
-                .with_reweight_ctx(reweight_ctx.clone());
+                let worker =
+                    SpellerWorker::new(self.clone(), self.read(&lower), config, output_mode)
+                        .with_reweight_ctx(reweight_ctx.clone());
                 let mut suggestions = worker.suggest();
                 if !suggestions.is_empty() {
                     apply_first_results_reweight(
@@ -2896,6 +2926,7 @@ mod mark_tests {
     use crate::transducer::dhfst::acceptor_writer::{AcceptorOptions, write_acceptor};
     use crate::transducer::hfst::HfstTransducer;
     use crate::transducer::hfst::test_support::{OlState, ol_bytes};
+    use crate::util::normal::nfd;
 
     /// A lexicon of `words`, each the symbols it is spelled with.
     fn lexicon(symbols: &[&str], words: &[&[&str]]) -> HfstTransducer {
@@ -2997,6 +3028,202 @@ mod mark_tests {
         for typed in ["xu", "x\u{30c}uu", "x\u{30c}\u{30c}u", "x\u{30c}"] {
             let found = speller.clone().suggest(typed);
             assert_eq!(found[0].value, "x\u{30c}u", "{typed}: {found:?}");
+        }
+    }
+
+    const EPSILON: &str = "@_EPSILON_SYMBOL_@";
+
+    /// Letters spelled as real lexicons spell them. Evenki's has `й` as one
+    /// character beside `и` and a macron, Lushootseed's `š` beside `x` and the
+    /// same caron, Votic's a mark below after `õ`, which is not its canonical
+    /// place, Kiowa's one symbol for `ē̲` with its marks the other way round,
+    /// and Sakirabiá's has `õ` in both forms.
+    const MIXED: [&str; 17] = [
+        EPSILON,
+        "и",
+        "\u{304}",
+        "й",
+        "\u{161}",
+        "x",
+        "\u{30c}",
+        "\u{f5}",
+        "\u{32d}",
+        "\u{113}\u{332}",
+        "o\u{303}",
+        "n",
+        "g",
+        "ng",
+        "s",
+        "a",
+        "\u{1c6}",
+    ];
+    const MIXED_WORDS: [&[&str]; 9] = [
+        &["n", "и", "\u{304}", "й"],
+        &["\u{161}", "a", "x", "\u{30c}"],
+        &["a", "\u{f5}", "\u{32d}", "n"],
+        &["n", "\u{113}\u{332}", "s"],
+        &["s", "\u{f5}", "n"],
+        &["a", "o\u{303}", "x"],
+        &["n", "o\u{303}", "a", "\u{f5}"],
+        &["a", "ng", "a"],
+        &["s", "n", "g", "a"],
+    ];
+
+    fn mixed() -> Arc<HfstSpeller<HfstTransducer, HfstTransducer>> {
+        HfstSpeller::new(error_model(&MIXED), lexicon(&MIXED, &MIXED_WORDS))
+    }
+
+    /// `word` as it is, and in each of Unicode's forms.
+    fn forms(word: &str) -> [String; 3] {
+        [word.into(), nfc(word).into(), nfd(word).into()]
+    }
+
+    #[test]
+    fn a_word_is_accepted_in_every_form_of_its_letters() {
+        let speller = mixed();
+        for symbols in MIXED_WORDS {
+            let word = symbols.concat();
+            for typed in forms(&word) {
+                assert!(
+                    accepts(&speller, &typed),
+                    "{typed} ({})",
+                    typed.escape_unicode()
+                );
+                let capitals = typed.to_uppercase();
+                assert!(accepts(&speller, &capitals), "{capitals}");
+            }
+        }
+        // One form for one letter, and another for the next.
+        assert!(accepts(&speller, "n\u{f5}ao\u{303}"));
+    }
+
+    #[test]
+    fn a_word_that_is_not_one_is_refused_in_every_form_of_its_letters() {
+        let speller = mixed();
+        // Without a mark, with one more, with another one, and with a mark on
+        // the letter beside.
+        for word in [
+            "nий",
+            "nӣӣ",
+            "ӣй",
+            "sax\u{30c}",
+            "\u{161}ax",
+            "\u{161}\u{30c}ax\u{30c}",
+        ] {
+            for typed in forms(word) {
+                assert!(
+                    !accepts(&speller, &typed),
+                    "{typed} ({})",
+                    typed.escape_unicode()
+                );
+            }
+        }
+        for word in [
+            "a\u{f5}n",
+            "ao\u{32d}n",
+            "nēs",
+            "ne\u{332}s",
+            "sòn",
+            "son",
+            "\u{1c6}",
+        ] {
+            for typed in forms(word) {
+                assert!(
+                    !accepts(&speller, &typed),
+                    "{typed} ({})",
+                    typed.escape_unicode()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_suggestion_has_the_letters_as_they_were_typed() {
+        let speller = mixed();
+        let best = |typed: &str| speller.clone().suggest(typed)[0].value.to_string();
+        // Composed, as our keyboards send it, though the lexicon has the macron
+        // apart. Unicode has no character for `x̌`.
+        assert_eq!(best("nӣ"), "nӣй");
+        assert_eq!(best("nий"), "nӣй");
+        assert_eq!(best("\u{161}aax\u{30c}"), "\u{161}ax\u{30c}");
+        // What is typed apart comes back apart, and `й` does not with it.
+        assert_eq!(best("nи\u{304}"), "nи\u{304}й");
+        assert_eq!(best("s\u{30c}aax\u{30c}"), "s\u{30c}ax\u{30c}");
+    }
+
+    #[test]
+    fn no_suggestion_looks_like_the_typed_word_and_differs_from_it() {
+        let speller = mixed();
+        for symbols in MIXED_WORDS {
+            let word = symbols.concat();
+            for typed in forms(&word) {
+                let found = speller.clone().suggest(&typed);
+                let alike: Vec<&str> = (found.iter().map(|s| s.value()))
+                    .filter(|value| nfc(value) == nfc(&typed))
+                    .collect();
+                assert_eq!(alike, [typed.as_str()], "{found:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_misspelling_costs_the_same_in_every_form_of_its_letters() {
+        let speller = mixed();
+        for word in [
+            "nӣйй",
+            "\u{161}aax\u{30c}",
+            "a\u{f5}\u{32d}nn",
+            "s\u{f5}\u{f5}n",
+            "a\u{f5}xx",
+        ] {
+            let answers = forms(word).map(|typed| {
+                assert!(!accepts(&speller, &typed), "{typed}");
+                (speller.clone().suggest(&typed).iter())
+                    .map(|s| (nfc(s.value()).into_owned(), s.weight()))
+                    .collect::<Vec<_>>()
+            });
+            assert!(!answers[0].is_empty(), "{word}");
+            assert_eq!(answers[0], answers[1], "{word}");
+            assert_eq!(answers[0], answers[2], "{word}");
+        }
+    }
+
+    /// The error model knows a letter the lexicon does not, here as one
+    /// character, and takes it for what it is in either form.
+    #[test]
+    fn a_letter_of_the_error_model_alone_is_corrected_in_every_form() {
+        let symbols = [EPSILON, "n", "a", "\u{f1}"];
+        let states = [(
+            Some(0.0),
+            vec![(1, 1, 0, 0.0), (2, 2, 0, 0.0), (3, 1, 0, 1.0)],
+        )];
+        let model = HfstTransducer::from_bytes(&ol_bytes(&symbols, &states), "errmodel.hfst");
+        let speller = HfstSpeller::new(
+            model.expect("loads"),
+            lexicon(&symbols[..3], &[&["n", "a"]]),
+        );
+        for typed in ["\u{f1}a", "n\u{303}a"] {
+            assert!(!accepts(&speller, typed));
+            assert_eq!(speller.clone().suggest(typed)[0].value, "na", "{typed}");
+        }
+    }
+
+    #[test]
+    fn a_form_is_generated_from_a_lemma_in_every_form_of_its_letters() {
+        let speller = mixed();
+        for typed in forms("nӣй") {
+            let made = speller.clone().generate(&typed);
+            assert_eq!(made.len(), 1, "{typed}: {made:?}");
+            assert_eq!(made[0].surface, "nи\u{304}й");
+        }
+        assert!(speller.generate("nий").is_empty());
+    }
+
+    #[test]
+    fn a_letter_under_a_pile_of_marks_is_read_in_no_time() {
+        let marks: String = ["\u{304}", "\u{32d}", "\u{30c}"].concat().repeat(40);
+        for word in [format!("nи{marks}й"), marks] {
+            assert!(!accepts(&mixed(), &format!("a{word}")));
         }
     }
 

@@ -106,10 +106,14 @@ for result in lookup(&analyser, "sámi") {
 The word is read as `hfst-optimized-lookup` reads it, by longest match over
 the transducer's input symbols, so a generator's tags such as `+N` are read
 whole; text no symbol matches is read a grapheme cluster at a time as
-`@_UNKNOWN_SYMBOL_@` where the transducer has one. (The speller reads its
-input so too, but takes a grapheme cluster apart only where the lexicon has a
-symbol for each of its parts.) A `transducer::Lookup` keeps its tables from
-one word to the next.
+`@_UNKNOWN_SYMBOL_@` where the transducer has one. A `transducer::Lookup` keeps
+its tables from one word to the next.
+
+The speller reads a word in every way the lexicon's symbols spell it, with
+letters compared as Unicode compares them: a word is accepted whether its `ӣ` was
+typed as one character or as `и` and a macron, and whichever of the two the
+lexicon has. Suggestions are composed (NFC), but a letter that is in the typed
+word comes back as it was typed.
 
 ### From JavaScript
 

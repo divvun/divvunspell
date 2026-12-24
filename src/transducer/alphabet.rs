@@ -3,9 +3,9 @@ use std::sync::OnceLock;
 use hashbrown::HashMap;
 use serde::{Deserialize, Serialize};
 use smol_str::SmolStr;
-use unic_segment::Graphemes;
 
 use crate::transducer::Transducer;
+use crate::transducer::reading::Letters;
 use crate::types::{FlagDiacriticOperation, OperationsMap, SymbolNumber};
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -42,18 +42,10 @@ pub struct TransducerAlphabet {
     /// adds, so it holds for the alphabet's lifetime.
     #[serde(skip)]
     pub(crate) longest_input: OnceLock<usize>,
-}
-
-/// Whether a grapheme cluster of `text` ends at byte `at`.
-fn ends_cluster(text: &str, at: usize) -> bool {
-    let mut end = 0;
-    Graphemes::new(text)
-        .map(|cluster| {
-            end += cluster.len();
-            end
-        })
-        .find(|end| *end >= at)
-        == Some(at)
+    /// What [`letters`](Self::letters) gives, found on first use; it holds for
+    /// the alphabet's lifetime for the same reason.
+    #[serde(skip)]
+    pub(crate) letters: OnceLock<Letters>,
 }
 
 impl TransducerAlphabet {
@@ -158,38 +150,17 @@ impl TransducerAlphabet {
             })
     }
 
-    /// Cut `word` into the pieces a speller reads as one symbol each: the
-    /// longest symbols of this alphabet that are whole grapheme clusters, such
-    /// as Yup'ik's `ng`. Where there is none, a cluster is read as its parts if
-    /// this alphabet has a symbol for each: most lexicons spell `x\u{30c}` with
-    /// one, but one whose rules take letters apart, as Lushootseed's do, has a
-    /// symbol for the letter and one for the mark.
-    ///
-    /// A cluster that is neither stays whole, as one unknown symbol.
-    pub(crate) fn split_word<'w>(&self, word: &'w str) -> Vec<&'w str> {
-        let mut pieces = Vec::with_capacity(word.len());
-        let mut rest = word;
-        while let Some(cluster) = Graphemes::new(rest).next() {
-            let read = self.longest_input_symbol(rest).map_or(0, |(_, len)| len);
-            if read > cluster.len() && ends_cluster(rest, read) {
-                pieces.push(&rest[..read]);
-                rest = &rest[read..];
-                continue;
-            }
-            let start = pieces.len();
-            let mut left = cluster;
-            while let Some((_, len)) = self.longest_input_symbol(left) {
-                let (piece, after) = left.split_at(len);
-                pieces.push(piece);
-                left = after;
-            }
-            if !left.is_empty() {
-                pieces.truncate(start);
-                pieces.push(cluster);
-            }
-            rest = &rest[cluster.len()..];
-        }
-        pieces
+    /// The input symbols and the text of each, by their numbers.
+    pub(crate) fn input_symbols(&self) -> impl Iterator<Item = (&str, SymbolNumber)> {
+        (self.key_table.iter().zip(0..))
+            .map(|(text, number)| (text.as_str(), SymbolNumber(number)))
+            .filter(|(text, symbol)| self.string_to_symbol.get(*text) == Some(symbol))
+            .filter(|(_, symbol)| self.is_input_symbol(*symbol))
+    }
+
+    /// The input symbols by their text, for text in any form.
+    pub(crate) fn letters(&self) -> &Letters {
+        self.letters.get_or_init(|| Letters::new(self))
     }
 
     #[inline(always)]

@@ -1905,18 +1905,17 @@ fn test_long_repeated_input() {
 // ===========================================================================
 
 #[test]
-fn test_decomposed_vs_precomposed() {
+fn test_decomposed_and_precomposed_are_one_letter() {
     let s = test_speller();
-    // Lexicon has "cär" with precomposed ä (U+00E4, single codepoint).
-    // Input with DECOMPOSED ä (a + combining diaeresis, U+0061 U+0308) is a
-    // different byte sequence. to_input_vec does a HashMap lookup on the grapheme
-    // string — the decomposed form won't match the precomposed key.
-    let decomposed = "ca\u{0308}r"; // a + combining diaeresis
+    // Lexicon has "cär" with precomposed ä (U+00E4, single codepoint). A
+    // decomposed one (a + combining diaeresis) looks the same, and nobody can
+    // see which of the two a keyboard sent.
+    let decomposed = "ca\u{0308}r";
     assert_ne!(decomposed, "cär", "sanity: decomposed ≠ precomposed");
-    // Should NOT be recognized as correct (different symbol lookup)
-    assert!(!s.clone().is_correct(decomposed));
-    // But should not crash either
-    let _suggs = s.clone().suggest(decomposed);
+    assert!(s.clone().is_correct("cär"));
+    assert!(s.clone().is_correct(decomposed));
+    // Another mark is another letter.
+    assert!(!s.clone().is_correct("ca\u{0301}r"));
 }
 
 #[test]
@@ -2658,25 +2657,13 @@ fn test_identity_raw_symbol_in_suggest() {
 }
 
 #[test]
-fn test_identity_replacement_uses_mutator_symbol() {
+fn test_identity_writes_the_input_character() {
     let s = identity_speller();
-    // Identity replacement sets sym = self.input[input_state], which is a MUTATOR
-    // symbol number. But string_from_symbols uses the LEXICON's key_table. When
-    // the symbol spaces differ, the output character is wrong (mutator sym 3='a'
-    // maps to lexicon key_table[3]='t', giving "ctt" instead of "cat").
-    //
-    // This is expected: real HFST spellers use identity in the MUTATOR (error model),
-    // not the lexicon. Identity in the lexicon is only for acceptance testing,
-    // not for producing correct output strings.
+    // The lexicon and the error model number their symbols differently, and
+    // what an identity arc writes is read back in the lexicon's.
     let analyses = s.clone().analyze_output("cat");
-    assert!(!analyses.is_empty(), "should produce analyses");
-    // The output contains mutator-symbol-mapped characters, not the originals
     let values: Vec<String> = analyses.iter().map(|a| a.value.to_string()).collect();
-    assert!(
-        values.iter().any(|v| v == "ctt"),
-        "identity replacement uses mutator symbol space: {:?}",
-        values
-    );
+    assert!(values.iter().any(|v| v == "cat"), "{values:?}");
 }
 
 // ===========================================================================

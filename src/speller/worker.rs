@@ -7,10 +7,12 @@ use std::sync::Arc;
 use super::subset::{MutatorSubsets, SubsetStats};
 use super::{HfstSpeller, OutputMode, SpellerConfig};
 use crate::speller::suggestion::{Suggestion, WeightDetails};
+use crate::transducer::reading::{Reading, Step};
 use crate::transducer::symbol_transition::SymbolTransition;
 use crate::transducer::tree_node::{NodeTables, TreeNode};
 use crate::transducer::{ArcGroup, SymbolSet, Transducer};
-use crate::types::{SymbolNumber, TransitionTableIndex, Weight};
+use crate::types::{InputIndex, SymbolNumber, TransitionTableIndex, Weight};
+use crate::util::normal::nfc;
 
 #[inline(always)]
 fn speller_start_node() -> Vec<TreeNode> {
@@ -477,24 +479,14 @@ impl Closed {
 
 pub struct SpellerWorker<'c, T: Transducer, U: Transducer> {
     speller: Arc<HfstSpeller<T, U>>,
-    input: Vec<SymbolNumber>,
-    /// Lexicon-alphabet copy of the input, one symbol per grapheme.
-    ///
-    /// For the suggest path (`input` is mutator-alphabet), this lets
-    /// `queue_mutator_arcs` substitute the real lexicon symbol when the
-    /// mutator passes an input through via identity/unknown. Without it,
-    /// a character like "Z" that is outside the mutator's alphabet would
-    /// map to the mutator's UNKNOWN marker, translate into a synthetic
-    /// lexicon symbol, and fail to match the lexicon's explicit `Z` arcs
-    /// (lang-sma#160).
-    ///
-    /// For `is_correct`/`analyze` workers this is just a copy of `input`.
-    lexicon_input: Vec<SymbolNumber>,
+    /// The word, in the lexicon's symbols. The error model is asked about
+    /// each as its own symbol for it, but where it passes one it does not know
+    /// through, the lexicon's is what it passes: a character like "Z" that is
+    /// outside the error model's alphabet still matches the lexicon's explicit
+    /// `Z` arcs (lang-sma#160).
+    input: Reading,
     config: &'c SpellerConfig,
     output_mode: OutputMode,
-    /// When true, `input` already holds lexicon-alphabet symbols, so
-    /// `lexicon_consume` skips the mutator-to-lexicon translator step.
-    input_is_lexicon_alphabet: bool,
     /// Prices candidates the way `suggest_case` will after the search, so the
     /// n-best cutoff prunes in final (post-reweight) order. `None` on the
     /// lexicon-only paths (`is_correct`/`analyze`), which never reweight.
@@ -510,35 +502,22 @@ where
     T: Transducer,
     U: Transducer,
 {
-    /// Construct a worker whose `input` is in the **mutator** alphabet.
-    ///
-    /// Use this for the suggest path, where `consume_input` and
-    /// `queue_mutator_arcs` walk the mutator transducer directly.
-    /// `lexicon_consume` translates via `alphabet_translator` when it needs
-    /// to query the lexicon.
-    ///
-    /// `lexicon_input` must be the same word tokenised through the **lexicon**
-    /// alphabet (via `HfstSpeller::to_input_vec_lexicon`); the lexicon walk
-    /// falls back to it when the mutator passes a grapheme through via
-    /// identity/unknown.
+    /// A worker for the word that `input` is [`HfstSpeller::read`]'s reading
+    /// of.
     #[inline(always)]
-    pub(crate) fn new_mutator_input(
+    pub(crate) fn new(
         speller: Arc<HfstSpeller<T, U>>,
-        input: Vec<SymbolNumber>,
-        lexicon_input: Vec<SymbolNumber>,
+        input: Reading,
         config: &'c SpellerConfig,
         output_mode: OutputMode,
     ) -> SpellerWorker<'c, T, U> {
-        debug_assert_eq!(input.len(), lexicon_input.len());
         let lexicon_least = speller.lexicon_least_arc_weight();
         SpellerWorker {
             lexicon_least,
             speller,
             input,
-            lexicon_input,
             config,
             output_mode,
-            input_is_lexicon_alphabet: false,
             reweight_ctx: None,
         }
     }
@@ -548,29 +527,18 @@ where
         self
     }
 
-    /// Construct a worker whose `input` is already in the **lexicon** alphabet.
-    ///
-    /// Use this for lexicon-only traversals (`is_correct`, `analyze`) where
-    /// `input` came from `HfstSpeller::to_input_vec_lexicon`. `lexicon_consume`
-    /// skips translator indirection for these workers.
-    #[inline(always)]
-    pub(crate) fn new_lexicon_input(
-        speller: Arc<HfstSpeller<T, U>>,
-        input: Vec<SymbolNumber>,
-        config: &'c SpellerConfig,
-        output_mode: OutputMode,
-    ) -> SpellerWorker<'c, T, U> {
-        let lexicon_least = speller.lexicon_least_arc_weight();
-        SpellerWorker {
-            lexicon_least,
-            speller,
-            lexicon_input: input.clone(),
-            input,
-            config,
-            output_mode,
-            input_is_lexicon_alphabet: true,
-            reweight_ctx: None,
-        }
+    /// The symbol an `@_IDENTITY_@` arc of the lexicon stands for at `node`.
+    fn typed_symbol(&self, node: &TreeNode) -> SymbolNumber {
+        (self.input.steps(node.input_state).next()).map_or(SymbolNumber::ZERO, |step| step.symbol)
+    }
+
+    /// The word, for messages about it.
+    fn word(&self) -> SmolStr {
+        let symbols: Vec<SymbolNumber> = self.input.symbols().collect();
+        self.speller
+            .lexicon()
+            .alphabet()
+            .string_from_symbols(&symbols)
     }
 
     #[inline(always)]
@@ -734,7 +702,7 @@ where
         outputs: SymbolSet<'_>,
         target: TransitionTableIndex,
         weight: Weight,
-        input_increment: i16,
+        next_input: InputIndex,
         input_lexicon_sym: Option<SymbolNumber>,
         output_nodes: &mut Vec<TreeNode>,
     ) {
@@ -749,7 +717,7 @@ where
                 sym,
                 target,
                 weight,
-                input_increment,
+                next_input,
                 input_lexicon_sym,
                 output_nodes,
             );
@@ -792,7 +760,7 @@ where
         sym: SymbolNumber,
         target: TransitionTableIndex,
         weight: Weight,
-        input_increment: i16,
+        next_input: InputIndex,
         input_lexicon_sym: Option<SymbolNumber>,
         output_nodes: &mut Vec<TreeNode>,
     ) {
@@ -818,7 +786,7 @@ where
                 next_node,
                 target,
                 weight,
-                input_increment,
+                next_input,
                 input_lexicon_sym,
                 output_nodes,
             );
@@ -853,7 +821,7 @@ where
                 upper,
                 target,
                 weight + case_weight,
-                input_increment,
+                next_input,
                 output_nodes,
             );
         }
@@ -872,7 +840,7 @@ where
                         unknown,
                         target,
                         weight,
-                        input_increment,
+                        next_input,
                         output_nodes,
                     );
                 }
@@ -887,7 +855,7 @@ where
                         identity,
                         target,
                         weight,
-                        input_increment,
+                        next_input,
                         output_nodes,
                     );
                 }
@@ -903,7 +871,7 @@ where
             trans_sym,
             target,
             weight,
-            input_increment,
+            next_input,
             output_nodes,
         );
     }
@@ -945,7 +913,7 @@ where
                         sym,
                         target,
                         weight,
-                        0,
+                        next_node.input_state,
                         None,
                         output_nodes,
                     );
@@ -962,7 +930,7 @@ where
                     outputs,
                     target,
                     weight,
-                    0,
+                    next_node.input_state,
                     None,
                     output_nodes,
                 ),
@@ -979,7 +947,7 @@ where
         input_sym: SymbolNumber,
         mutator_state: TransitionTableIndex,
         mutator_weight: Weight,
-        input_increment: i16,
+        next_input: InputIndex,
         output_nodes: &mut Vec<TreeNode>,
     ) {
         let lexicon = self.speller.lexicon();
@@ -996,7 +964,7 @@ where
                     transition,
                     mutator_state,
                     mutator_weight,
-                    input_increment,
+                    next_input,
                     output_nodes,
                 );
             }
@@ -1012,7 +980,7 @@ where
                 // Symbol replacement here is unfortunate but necessary.
                 if let Some(id) = identity {
                     if sym == id {
-                        sym = self.input[next_node.input_state.0 as usize];
+                        sym = self.typed_symbol(next_node);
                     }
                 }
 
@@ -1026,7 +994,7 @@ where
                         OutputMode::WithoutTags => next_node.update(
                             tables,
                             input_sym,
-                            Some(next_node.input_state.incr(input_increment as u32)),
+                            Some(next_input),
                             mutator_state,
                             noneps_trans.target().unwrap(),
                             noneps_trans.weight().unwrap() + mutator_weight,
@@ -1035,7 +1003,7 @@ where
                         OutputMode::WithTags => next_node.update(
                             tables,
                             sym,
-                            Some(next_node.input_state.incr(input_increment as u32)),
+                            Some(next_input),
                             mutator_state,
                             noneps_trans.target().unwrap(),
                             noneps_trans.weight().unwrap() + mutator_weight,
@@ -1066,14 +1034,14 @@ where
         transition: SymbolTransition,
         mutator_state: TransitionTableIndex,
         mutator_weight: Weight,
-        input_increment: i16,
+        next_input: InputIndex,
         output_nodes: &mut Vec<TreeNode>,
     ) {
         let Some(mut sym) = transition.symbol() else {
             return;
         };
         if identity == Some(sym) {
-            sym = self.input[next_node.input_state.0 as usize];
+            sym = self.typed_symbol(next_node);
         }
         let lexicon_weight = transition.weight().expect("a lexicon arc has a weight");
         if !self.is_under_weight_limit(
@@ -1089,7 +1057,7 @@ where
         output_nodes.push(next_node.update(
             tables,
             output,
-            Some(next_node.input_state.incr(input_increment as u32)),
+            Some(next_input),
             mutator_state,
             transition.target().expect("a lexicon arc has a target"),
             lexicon_weight + mutator_weight,
@@ -1122,7 +1090,7 @@ where
         next_node: &TreeNode,
         mutator_state: TransitionTableIndex,
         mutator_weight: Weight,
-        input_increment: i16,
+        next_input: InputIndex,
         exclude: Option<SymbolNumber>,
         output_nodes: &mut Vec<TreeNode>,
     ) {
@@ -1153,7 +1121,7 @@ where
                 candidate,
                 mutator_state,
                 mutator_weight,
-                input_increment,
+                next_input,
                 output_nodes,
             );
         }
@@ -1167,13 +1135,9 @@ where
         next_node: &TreeNode,
         subsets: Option<&mut MutatorSubsets>,
         input_sym: SymbolNumber,
+        step: Step,
         output_nodes: &mut Vec<TreeNode>,
     ) -> bool {
-        let input_lexicon_sym = self
-            .lexicon_input
-            .get(next_node.input_state.0 as usize)
-            .copied();
-
         self.for_each_mutator_arc(
             subsets,
             next_node.mutator_state,
@@ -1189,7 +1153,7 @@ where
                             output_nodes.push(next_node.update(
                                 tables,
                                 SymbolNumber::ZERO,
-                                Some(next_node.input_state.incr(1)),
+                                Some(step.next),
                                 target,
                                 next_node.lexicon_state,
                                 weight,
@@ -1206,8 +1170,8 @@ where
                         sym,
                         target,
                         weight,
-                        1,
-                        input_lexicon_sym,
+                        step.next,
+                        Some(step.symbol),
                         output_nodes,
                     );
                 }
@@ -1223,8 +1187,8 @@ where
                     outputs,
                     target,
                     weight,
-                    1,
-                    input_lexicon_sym,
+                    step.next,
+                    Some(step.symbol),
                     output_nodes,
                 ),
             },
@@ -1240,19 +1204,11 @@ where
         mut subsets: Option<&mut MutatorSubsets>,
         output_nodes: &mut Vec<TreeNode>,
     ) -> bool {
-        let mutator = self.speller.mutator();
-        let input_state = next_node.input_state.0 as usize;
+        let alphabet = self.speller.mutator().alphabet();
 
-        if input_state >= self.input.len() {
-            return true;
-        }
-
-        let input_sym = self.input[input_state];
-        let alphabet = mutator.alphabet();
-
-        // A grapheme the error model has never seen was replaced by the model's
-        // UNKNOWN marker in `to_input_vec` (or by epsilon, for a model with no
-        // UNKNOWN symbol at all). That marker is not a symbol to match
+        // A letter the error model has never seen is the model's UNKNOWN
+        // marker to `mutator_of` (or epsilon, for a model with no UNKNOWN
+        // symbol at all). That marker is not a symbol to match
         // literally: it stands for "some character outside the alphabet", and
         // *both* of the model's wildcard arc classes apply to it —
         // `@_IDENTITY_@` passes the character through unchanged, `@_UNKNOWN_@`
@@ -1269,33 +1225,30 @@ where
         // determinised build charges a substitution for a character it should
         // have passed through for nothing. Explore both classes and neither
         // compilation shows.
-        let input_is_out_of_alphabet = match alphabet.unknown() {
-            Some(unknown) => input_sym == unknown,
-            None => input_sym == SymbolNumber::ZERO,
-        };
+        for step in self.input.steps(next_node.input_state) {
+            let input_sym = self.speller.mutator_of(step.symbol);
+            let input_is_out_of_alphabet = match alphabet.unknown() {
+                Some(unknown) => input_sym == unknown,
+                None => input_sym == SymbolNumber::ZERO,
+            };
+            let identity = alphabet.identity().filter(|_| input_is_out_of_alphabet);
 
-        if input_is_out_of_alphabet
-            && let Some(identity) = alphabet.identity()
-            && !self.queue_mutator_arcs(
-                tables,
-                max_weight,
-                next_node,
-                subsets.as_deref_mut(),
-                identity,
-                output_nodes,
-            )
-        {
-            return false;
+            for symbol in identity.into_iter().chain([input_sym]) {
+                if !self.queue_mutator_arcs(
+                    tables,
+                    max_weight,
+                    next_node,
+                    subsets.as_deref_mut(),
+                    symbol,
+                    step,
+                    output_nodes,
+                ) {
+                    return false;
+                }
+            }
         }
 
-        self.queue_mutator_arcs(
-            tables,
-            max_weight,
-            next_node,
-            subsets,
-            input_sym,
-            output_nodes,
-        )
+        true
     }
 
     #[inline(always)]
@@ -1308,73 +1261,37 @@ where
     ) {
         let mutator = self.speller.mutator();
         let lexicon = self.speller.lexicon();
-        let input_state = next_node.input_state.0 as usize;
+        let lookup = next_node.lexicon_state.incr();
 
-        if input_state >= self.input.len() {
-            return;
-        }
+        for step in self.input.steps(next_node.input_state) {
+            let mut consume = |symbol: SymbolNumber| {
+                self.queue_lexicon_arcs(
+                    tables,
+                    max_weight,
+                    next_node,
+                    symbol,
+                    next_node.mutator_state,
+                    Weight::ZERO,
+                    step.next,
+                    output_nodes,
+                )
+            };
 
-        let input_sym = if self.input_is_lexicon_alphabet {
-            self.input[input_state]
-        } else {
-            let alphabet_translator = self.speller.alphabet_translator();
-            alphabet_translator[self.input[input_state].0 as usize]
-        };
-        let next_lexicon_state = next_node.lexicon_state.incr();
-        //        tracing::trace!(
-        //            "lexicon consuming {}: {}",
-        //            input_sym,
-        //            self.speller
-        //                .lexicon
-        //                .alphabet()
-        //                .string_from_symbols(&[input_sym])
-        //        );
-
-        if !lexicon.has_transitions(next_lexicon_state, Some(input_sym)) {
-            // we have no regular transitions for this
-            if input_sym >= lexicon.alphabet().initial_symbol_count() {
-                let identity = mutator.alphabet().identity();
-                if lexicon.has_transitions(next_lexicon_state, identity) {
-                    self.queue_lexicon_arcs(
-                        tables,
-                        max_weight,
-                        &next_node,
-                        identity.unwrap(),
-                        next_node.mutator_state,
-                        Weight::ZERO,
-                        1,
-                        output_nodes,
-                    );
-                }
-
-                let unknown = mutator.alphabet().unknown();
-                if lexicon.has_transitions(next_lexicon_state, unknown) {
-                    self.queue_lexicon_arcs(
-                        tables,
-                        max_weight,
-                        &next_node,
-                        unknown.unwrap(),
-                        next_node.mutator_state,
-                        Weight::ZERO,
-                        1,
-                        output_nodes,
-                    );
+            if lexicon.has_transitions(lookup, Some(step.symbol)) {
+                consume(step.symbol);
+            } else if step.symbol >= lexicon.alphabet().initial_symbol_count() {
+                // No regular transitions, and not a symbol of the lexicon's
+                // own: it may still travel on a wildcard.
+                let alphabet = mutator.alphabet();
+                for wildcard in [alphabet.identity(), alphabet.unknown()] {
+                    if let Some(wildcard) = wildcard
+                        && lexicon.has_transitions(lookup, Some(wildcard))
+                    {
+                        consume(wildcard);
+                    }
                 }
             }
-
-            return;
         }
-
-        self.queue_lexicon_arcs(
-            tables,
-            max_weight,
-            &next_node,
-            input_sym,
-            next_node.mutator_state,
-            Weight::ZERO,
-            1,
-            output_nodes,
-        );
     }
 
     #[inline(always)]
@@ -1422,7 +1339,7 @@ where
         let mut nodes = speller_start_node();
         tracing::trace!("beginning is_correct {:?}?", self.input);
         while let Some(next_node) = nodes.pop() {
-            if next_node.input_state.0 as usize == self.input.len()
+            if self.input.is_end(next_node.input_state)
                 && self.speller.lexicon().is_final(next_node.lexicon_state)
             {
                 return true;
@@ -1447,7 +1364,7 @@ where
         let mut best: Option<Weight> = None;
 
         while let Some(next_node) = nodes.pop() {
-            if next_node.input_state.0 as usize == self.input.len()
+            if self.input.is_end(next_node.input_state)
                 && self.speller.lexicon().is_final(next_node.lexicon_state)
             {
                 let weight = next_node.weight()
@@ -1471,16 +1388,15 @@ where
     }
 
     /// Every lexicon form that spells the input with any of its letters in
-    /// the other case, with the cheapest weight of each, in the lexicon's own
-    /// case. The input must be in the lexicon alphabet.
+    /// the other case, composed, with the cheapest weight of each, in the
+    /// lexicon's own case.
     pub(crate) fn caseless_forms(&self) -> Vec<(SmolStr, Weight)> {
-        debug_assert!(self.input_is_lexicon_alphabet);
         let tables = NodeTables::new(self.state_size());
         let mut nodes = speller_start_node();
         let mut forms: HashMap<SmolStr, Weight> = HashMap::new();
 
         while let Some(next_node) = nodes.pop() {
-            if next_node.input_state.0 as usize == self.input.len()
+            if self.input.is_end(next_node.input_state)
                 && self.speller.lexicon().is_final(next_node.lexicon_state)
             {
                 let form = self
@@ -1488,6 +1404,7 @@ where
                     .lexicon()
                     .alphabet()
                     .string_from_symbols(&tables.symbols(next_node.string));
+                let form = SmolStr::from(nfc(&form));
                 let weight = next_node.weight()
                     + self
                         .speller
@@ -1515,28 +1432,25 @@ where
         next_node: &TreeNode,
         output_nodes: &mut Vec<TreeNode>,
     ) {
-        let Some(&typed) = self.input.get(next_node.input_state.0 as usize) else {
-            return;
-        };
         let lexicon = self.speller.lexicon();
         let lookup = next_node.lexicon_state.incr();
-        let other = self
-            .speller
-            .upper_of(typed)
-            .or_else(|| self.speller.lower_of(typed));
 
-        for symbol in std::iter::once(typed).chain(other) {
-            if lexicon.has_transitions(lookup, Some(symbol)) {
-                self.queue_lexicon_arcs(
-                    tables,
-                    Weight::INFINITE,
-                    next_node,
-                    symbol,
-                    next_node.mutator_state,
-                    Weight::ZERO,
-                    1,
-                    output_nodes,
-                );
+        for step in self.input.steps(next_node.input_state) {
+            let other =
+                (self.speller.upper_of(step.symbol)).or_else(|| self.speller.lower_of(step.symbol));
+            for symbol in std::iter::once(step.symbol).chain(other) {
+                if lexicon.has_transitions(lookup, Some(symbol)) {
+                    self.queue_lexicon_arcs(
+                        tables,
+                        Weight::INFINITE,
+                        next_node,
+                        symbol,
+                        next_node.mutator_state,
+                        Weight::ZERO,
+                        step.next,
+                        output_nodes,
+                    );
+                }
             }
         }
     }
@@ -1548,7 +1462,7 @@ where
         tracing::trace!("beginning analyze {:?}", self.input);
         let mut lookups = HashMap::new();
         while let Some(next_node) = nodes.pop() {
-            if next_node.input_state.0 as usize == self.input.len()
+            if self.input.is_end(next_node.input_state)
                 && self.speller.lexicon().is_final(next_node.lexicon_state)
             {
                 let string = self
@@ -1711,7 +1625,6 @@ where
         // Total weight and the error model's share of it, keyed by output form.
         let mut corrections: HashMap<u32, (Weight, Weight)> = HashMap::new();
         let mut best_weight = Weight::MAX;
-        let key_table = self.speller.mutator().alphabet().key_table();
         let alphabet = self.speller.lexicon().alphabet();
         let n_best = self.config.n_best.unwrap_or(usize::MAX);
 
@@ -1795,7 +1708,7 @@ where
                 s.push_mutator_epsilons += (mutator_eps_mark - lexicon_eps_mark) as u64;
             }
 
-            let at_input_end = next_node.input_state.0 as usize == self.input.len();
+            let at_input_end = self.input.is_end(next_node.input_state);
             if !at_input_end
                 && !self.consume_input(
                     tables,
@@ -1913,11 +1826,7 @@ where
         // A stop leaves the queue non-empty, so say so: the corrections below
         // are the ones the search got to, not the ones the model has.
         if let Some(stop) = stop {
-            let word: SmolStr = self
-                .input
-                .iter()
-                .map(|sym| &*key_table[sym.0 as usize])
-                .collect();
+            let word = self.word();
             match stop {
                 SearchStop::Budget => tracing::debug!(
                     word = %word,
@@ -1949,28 +1858,33 @@ where
 
         if let Some(s) = stats.as_mut() {
             s.subsets = subsets.as_deref().map(MutatorSubsets::stats);
-            let word: SmolStr = self
-                .input
-                .iter()
-                .map(|sym| &*key_table[sym.0 as usize])
-                .collect();
-            s.report(&word, queue.len());
+            s.report(&self.word(), queue.len());
         }
 
-        // Convert symbol sequences to strings and build final suggestions
-        let string_corrections: HashMap<SmolStr, (Weight, Weight)> = corrections
-            .into_iter()
-            .map(|(string, w)| (alphabet.string_from_symbols(&tables.symbols(string)), w))
-            .collect();
+        // Convert symbol sequences to strings and build final suggestions. Two
+        // sequences can be one string, in a lexicon that spells a letter in two
+        // ways, and the cheaper is the suggestion.
+        let mut string_corrections: HashMap<SmolStr, (Weight, Weight)> = HashMap::new();
+        for (string, weights) in corrections {
+            let form = alphabet.string_from_symbols(&tables.symbols(string));
+            let form = match self.output_mode {
+                OutputMode::WithoutTags => SmolStr::from(nfc(&form)),
+                OutputMode::WithTags => form,
+            };
+            let best = string_corrections.entry(form).or_insert(weights);
+            if weights.0 < best.0 {
+                *best = weights;
+            }
+        }
 
         Some(self.generate_sorted_suggestions(&string_corrections))
     }
 
     // Analyze an output form using only the lexicon to get its weight
     fn analyze_output_form(&self, form: &str) -> Weight {
-        let temp_input = self.speller.to_input_vec_lexicon(form);
+        let temp_input = self.speller.read(form);
 
-        if temp_input.is_empty() {
+        if temp_input.is_end(InputIndex(0)) {
             return Weight(0.0);
         }
 
@@ -1986,7 +1900,7 @@ where
             ..self.config.clone()
         };
 
-        let temp_worker = SpellerWorker::new_lexicon_input(
+        let temp_worker = SpellerWorker::new(
             self.speller.clone(),
             temp_input,
             &temp_config,
@@ -1994,7 +1908,7 @@ where
         );
 
         while let Some(next_node) = nodes.pop() {
-            if next_node.input_state.0 as usize == temp_worker.input.len()
+            if temp_worker.input.is_end(next_node.input_state)
                 && lexicon.is_final(next_node.lexicon_state)
             {
                 let weight =

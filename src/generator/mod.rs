@@ -33,9 +33,10 @@ use hashbrown::HashSet;
 use smol_str::SmolStr;
 
 use crate::transducer::Transducer;
+use crate::transducer::reading::Reading;
 use crate::types::{
-    FlagDiacriticOperation, FlagDiacriticOperator, SymbolNumber, TransitionTableIndex, ValueNumber,
-    Weight,
+    FlagDiacriticOperation, FlagDiacriticOperator, InputIndex, SymbolNumber, TransitionTableIndex,
+    ValueNumber, Weight,
 };
 
 /// One generated surface form for a lemma.
@@ -85,14 +86,12 @@ pub(crate) fn generate_from_lexicon<T: Transducer>(
     lemma: &str,
     config: &GeneratorConfig,
 ) -> Vec<GenerationResult> {
-    let Some(lemma_syms) = tokenise_lemma_in(lexicon, lemma) else {
-        return Vec::new();
-    };
+    let lemma = lexicon.alphabet().letters().read(lemma, |_| None);
 
     let flag_size = lexicon.alphabet().state_size().0 as usize;
     let mut state = WalkState {
-        lemma_syms: &lemma_syms,
-        input_acc: Vec::with_capacity(32),
+        lemma: &lemma,
+        tags: Vec::with_capacity(32),
         output_acc: Vec::with_capacity(32),
         flag_state: vec![ValueNumber::ZERO; flag_size],
         results: Vec::new(),
@@ -105,7 +104,7 @@ pub(crate) fn generate_from_lexicon<T: Transducer>(
     walk(
         lexicon,
         TransitionTableIndex(0),
-        0,
+        InputIndex(0),
         Weight::ZERO,
         0,
         &mut state,
@@ -116,7 +115,7 @@ pub(crate) fn generate_from_lexicon<T: Transducer>(
 fn walk<T: Transducer>(
     lexicon: &T,
     node_state: TransitionTableIndex,
-    lemma_idx: usize,
+    lemma_at: InputIndex,
     weight: Weight,
     depth: usize,
     ws: &mut WalkState<'_>,
@@ -142,7 +141,7 @@ fn walk<T: Transducer>(
     // Emit if we're at a final state and the lemma is fully consumed
     // on the input tape. Multiple paths can yield identical
     // (surface, analysis) pairs; dedup at emit time.
-    if lemma_idx >= ws.lemma_syms.len() && lexicon.is_final(node_state) {
+    if ws.lemma.is_end(lemma_at) && lexicon.is_final(node_state) {
         let final_w = lexicon.final_weight(node_state).unwrap_or(Weight::ZERO);
         let total = weight + final_w;
         if total <= ws.config.max_weight {
@@ -150,8 +149,7 @@ fn walk<T: Transducer>(
             // surface = output tape; analysis = input tape *after* the
             // lemma chars (i.e. the morphology tag symbols).
             let surface = alphabet.string_from_symbols(&ws.output_acc);
-            let analysis_syms = &ws.input_acc[ws.lemma_syms.len()..];
-            let analysis = alphabet.string_from_symbols(analysis_syms);
+            let analysis = alphabet.string_from_symbols(&ws.tags);
             let key = (surface.clone(), analysis.clone());
             if ws.seen.insert(key) {
                 ws.results.push(GenerationResult {
@@ -167,17 +165,18 @@ fn walk<T: Transducer>(
     let operations = lexicon.alphabet().operations();
     for (input_sym, trans) in lexicon.free_arcs(node_state) {
         if input_sym == SymbolNumber::ZERO {
-            try_advance(lexicon, input_sym, trans, lemma_idx, weight, depth, ws);
+            try_advance(lexicon, trans, lemma_at, weight, depth, ws);
         } else if let Some(op) = operations.get(&input_sym) {
-            try_advance_with_flag(lexicon, input_sym, op, trans, lemma_idx, weight, depth, ws);
+            try_advance_with_flag(lexicon, op, trans, lemma_at, weight, depth, ws);
         }
     }
 
     // 2. Symbol input moves.
     //
     //    Phase A: while we're still consuming lemma symbols, only
-    //    follow the *exact* next lemma symbol on the input tape
-    //    (input-side walk, like the speller). This is O(1) per step.
+    //    follow the symbols that spell the next of the lemma on the
+    //    input tape (input-side walk, like the speller). This is O(1)
+    //    per step.
     //
     //    Phase B: once the lemma is consumed, enumerate all remaining
     //    input arcs — these are the morphology-tag arcs that carry
@@ -186,11 +185,14 @@ fn walk<T: Transducer>(
     //    `has_transitions(state.incr(), Some(sym))` MUST be checked
     //    before `transitions(state, sym)` — see same caveat in
     //    input-side callers in `speller/worker.rs`.
-    if lemma_idx < ws.lemma_syms.len() {
-        let sym = ws.lemma_syms[lemma_idx];
-        if lexicon.has_transitions(node_state.incr(), Some(sym)) {
-            for trans in lexicon.transitions(node_state, sym) {
-                try_advance(lexicon, sym, trans, lemma_idx, weight, depth, ws);
+    let lemma = ws.lemma;
+    if !lemma.is_end(lemma_at) {
+        for step in lemma.steps(lemma_at) {
+            let sym = step.symbol;
+            if lexicon.has_transitions(node_state.incr(), Some(sym)) {
+                for trans in lexicon.transitions(node_state, sym) {
+                    try_advance(lexicon, trans, step.next, weight, depth, ws);
+                }
             }
         }
     } else {
@@ -200,22 +202,34 @@ fn walk<T: Transducer>(
             if !lexicon.has_transitions(node_state.incr(), Some(sym)) {
                 continue;
             }
+            // Any further real input must be a multichar tag: a single
+            // character would mean we're walking through a longer lemma
+            // that has the requested lemma as a prefix.
+            let alphabet = lexicon.alphabet();
+            let is_tag = !alphabet.is_flag(sym);
+            if is_tag {
+                if alphabet.key_table()[sym.0 as usize].chars().count() <= 1 {
+                    continue;
+                }
+                ws.tags.push(sym);
+            }
             for trans in lexicon.transitions(node_state, sym) {
-                try_advance(lexicon, sym, trans, lemma_idx, weight, depth, ws);
+                try_advance(lexicon, trans, lemma_at, weight, depth, ws);
+            }
+            if is_tag {
+                ws.tags.pop();
             }
         }
     }
 }
 
-/// Take a single transition: push input/output symbols, advance lemma
-/// index if we matched the next expected lemma symbol on the input
-/// tape, recurse, then undo on backtrack.
+/// Take a single transition, which leaves the walk at `lemma_at` in the
+/// lemma: push the output symbol, recurse, then undo on backtrack.
 #[inline]
 fn try_advance<T: Transducer>(
     lexicon: &T,
-    input_sym: SymbolNumber,
     trans: crate::transducer::symbol_transition::SymbolTransition,
-    lemma_idx: usize,
+    lemma_at: InputIndex,
     weight: Weight,
     depth: usize,
     ws: &mut WalkState<'_>,
@@ -228,30 +242,7 @@ fn try_advance<T: Transducer>(
     let trans_w = trans.weight().unwrap_or(Weight::ZERO);
 
     let alphabet = lexicon.alphabet();
-    let input_is_real = input_sym != SymbolNumber::ZERO && !alphabet.is_flag(input_sym);
     let output_is_real = output_sym != SymbolNumber::ZERO && !alphabet.is_flag(output_sym);
-
-    // Lemma matching on the input tape: while there are unmatched
-    // lemma symbols left, a real (non-eps, non-flag) input must equal
-    // the next expected lemma symbol. Once the lemma is consumed,
-    // any further real input must be a multichar tag — a single-
-    // grapheme input would mean we're walking through a longer lemma
-    // that has the requested lemma as a prefix.
-    let new_lemma_idx = if lemma_idx < ws.lemma_syms.len() && input_is_real {
-        if input_sym == ws.lemma_syms[lemma_idx] {
-            lemma_idx + 1
-        } else {
-            return;
-        }
-    } else if input_is_real && lemma_idx >= ws.lemma_syms.len() {
-        let key = &alphabet.key_table()[input_sym.0 as usize];
-        if key.chars().count() <= 1 {
-            return;
-        }
-        lemma_idx
-    } else {
-        lemma_idx
-    };
 
     // Path-local cycle detection. Without it, flag-mediated cycles
     // and tag-cycles (compound-forming, etc.) blow up the search
@@ -262,35 +253,23 @@ fn try_advance<T: Transducer>(
         return;
     }
 
-    if input_is_real {
-        ws.input_acc.push(input_sym);
-    }
     if output_is_real {
         ws.output_acc.push(output_sym);
     }
 
-    walk(
-        lexicon,
-        target,
-        new_lemma_idx,
-        weight + trans_w,
-        depth + 1,
-        ws,
-    );
+    walk(lexicon, target, lemma_at, weight + trans_w, depth + 1, ws);
 
     if output_is_real {
         ws.output_acc.pop();
-    }
-    if input_is_real {
-        ws.input_acc.pop();
     }
     ws.on_path.remove(&target);
 }
 
 /// Mutable state threaded through the recursive walk.
 struct WalkState<'a> {
-    lemma_syms: &'a [SymbolNumber],
-    input_acc: Vec<SymbolNumber>,
+    lemma: &'a Reading,
+    /// The input symbols after the lemma: the morphology tags.
+    tags: Vec<SymbolNumber>,
     output_acc: Vec<SymbolNumber>,
     /// Flag-diacritic feature values, indexed by feature symbol number.
     /// Sized to `alphabet.state_size()`.
@@ -364,10 +343,9 @@ fn apply_flag(
 #[inline]
 fn try_advance_with_flag<T: Transducer>(
     lexicon: &T,
-    input_sym: SymbolNumber,
     op: &FlagDiacriticOperation,
     trans: crate::transducer::symbol_transition::SymbolTransition,
-    lemma_idx: usize,
+    lemma_at: InputIndex,
     weight: Weight,
     depth: usize,
     ws: &mut WalkState<'_>,
@@ -376,17 +354,8 @@ fn try_advance_with_flag<T: Transducer>(
         Some(u) => u,
         None => return,
     };
-    try_advance(lexicon, input_sym, trans, lemma_idx, weight, depth, ws);
+    try_advance(lexicon, trans, lemma_at, weight, depth, ws);
     if let Some(prev) = undo {
         ws.flag_state[op.feature.0 as usize] = prev;
     }
-}
-
-/// Map a lemma string to a sequence of symbol numbers in the lexicon's
-/// alphabet. Returns `None` if any grapheme is unknown.
-fn tokenise_lemma_in<T: Transducer>(transducer: &T, lemma: &str) -> Option<Vec<SymbolNumber>> {
-    let alphabet = transducer.alphabet();
-    (alphabet.split_word(lemma).into_iter())
-        .map(|piece| alphabet.string_to_symbol().get(piece).copied())
-        .collect()
 }

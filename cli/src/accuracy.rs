@@ -11,11 +11,18 @@ use clap::Parser;
 use divvun_fst::archive;
 use divvun_fst::speller::suggestion::Suggestion;
 use divvun_fst::speller::{ReweightingConfig, SpellerConfig};
+use divvun_fst::util::normal::nfc;
 use indicatif::{ParallelProgressIterator, ProgressBar, ProgressDrawTarget, ProgressStyle};
 use rayon::iter::{IntoParallelRefIterator, ParallelIterator};
 use serde::Serialize;
 use std::path::PathBuf;
 use unic_segment::Graphemes;
+
+/// Whether `suggestion` is `word`, in any of Unicode's forms: suggestions come
+/// composed, and a corpus can have either.
+fn suggests(suggestion: &Suggestion, word: &str) -> bool {
+    nfc(suggestion.value()) == nfc(word)
+}
 
 /// Calculate Damerau-Levenshtein distance based on grapheme clusters
 /// instead of Unicode code points, for proper handling of composed characters
@@ -281,7 +288,7 @@ impl SetSummary {
 
             let positions: Vec<Option<usize>> = corrections
                 .iter()
-                .map(|c| suggestions.iter().position(|s| &s.value == c))
+                .map(|c| suggestions.iter().position(|s| suggests(s, c)))
                 .collect();
 
             if positions.iter().any(|p| p.is_none()) {
@@ -551,7 +558,7 @@ pub fn run(args: AccuracyArgs) -> anyhow::Result<()> {
                         (Vec::new(), None, true)
                     } else {
                         let suggestions = archive.speller().suggest_with_config(&input, &cfg);
-                        let position = suggestions.iter().position(|x| &x.value == exp);
+                        let position = suggestions.iter().position(|x| suggests(x, exp));
                         (suggestions, position, false)
                     }
                 }

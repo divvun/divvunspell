@@ -12,6 +12,7 @@ pub mod thfst;
 pub(crate) mod alphabet;
 pub(crate) mod heuristic;
 mod lookup;
+pub(crate) mod reading;
 pub(crate) mod symbol_transition;
 pub(crate) mod tree_node;
 

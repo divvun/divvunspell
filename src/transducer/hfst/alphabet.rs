@@ -212,6 +212,7 @@ impl TransducerAlphabetParser {
             input_symbol_count: None,
             on_arcs: None,
             longest_input: std::sync::OnceLock::new(),
+            letters: std::sync::OnceLock::new(),
         };
         alphabet.index_flags();
         Ok(alphabet)
