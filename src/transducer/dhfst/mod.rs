@@ -183,6 +183,7 @@ pub enum DhfstType {
 
 impl DhfstType {
     /// The type a header's type byte names, or `None` for a reserved value.
+    /// Type 3 is taken: hfst-rs writes and reads its tokenisers as that.
     pub fn from_byte(byte: u8) -> Option<DhfstType> {
         match byte {
             1 => Some(DhfstType::ErrorModel),
