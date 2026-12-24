@@ -1968,19 +1968,7 @@ where
 
     // Analyze an output form using only the lexicon to get its weight
     fn analyze_output_form(&self, form: &str) -> Weight {
-        use unic_segment::Graphemes;
-
-        let lexicon_alphabet = self.speller.lexicon().alphabet();
-        let string_to_symbol = lexicon_alphabet.string_to_symbol();
-
-        let temp_input: Vec<SymbolNumber> = Graphemes::new(form)
-            .map(|ch| {
-                string_to_symbol
-                    .get(ch)
-                    .copied()
-                    .unwrap_or_else(|| lexicon_alphabet.unknown().unwrap_or(SymbolNumber::ZERO))
-            })
-            .collect();
+        let temp_input = self.speller.to_input_vec_lexicon(form);
 
         if temp_input.is_empty() {
             return Weight(0.0);

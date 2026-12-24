@@ -892,7 +892,7 @@ fn parse(b: &[u8], path: &Path) -> Result<Parsed, TransducerError> {
     let need = |wanted: [u8; 4]| sections.need(wanted, path);
 
     // SYMS
-    let (names, alphabet) = symbols(b, need(tag::SYMS)?, path)?;
+    let (names, mut alphabet) = symbols(b, need(tag::SYMS)?, path)?;
     let n_symbols = names.len() as u32;
     let is_free = |s: u16| s == 0 || alphabet.is_flag(SymbolNumber(s));
 
@@ -1040,7 +1040,13 @@ fn parse(b: &[u8], path: &Path) -> Result<Parsed, TransducerError> {
         distances,
         n_distances,
     };
-    let (n_arcs, n_free_arcs, used_slots) = check_slots(b, &layout, &is_free, path)?;
+    let Checked {
+        n_arcs,
+        n_free_arcs,
+        used_slots,
+        on_arcs,
+    } = check_slots(b, &layout, &is_free, path)?;
+    alphabet.on_arcs = Some(on_arcs);
 
     let meta = sections
         .find(tag::META)
@@ -1068,8 +1074,18 @@ fn bad_slot(path: &Path, p: usize, what: &'static str) -> TransducerError {
     corrupt(path, format!("slot {p}: {what}"))
 }
 
-/// Check every slot, and every record of `LIST` a slot names. Returns the
-/// number of arcs, of free arcs, and of slots that hold any. The extents of
+/// What [`check_slots`] finds.
+struct Checked {
+    /// Free arcs count too.
+    n_arcs: u64,
+    n_free_arcs: u64,
+    /// The slots that hold any arc.
+    used_slots: u32,
+    /// Whether each regular symbol up to `label_max` is on one.
+    on_arcs: Vec<bool>,
+}
+
+/// Check every slot, and every record of `LIST` a slot names. The extents of
 /// `CHCK`, `SLOT` and `LIST` are checked before this is called, so the reads
 /// below stay inside them.
 fn check_slots(
@@ -1077,7 +1093,7 @@ fn check_slots(
     l: &Layout,
     is_free: &impl Fn(u16) -> bool,
     path: &Path,
-) -> Result<(u64, u64, u32), TransducerError> {
+) -> Result<Checked, TransducerError> {
     let fields = l.target_bits + l.index_mask.count_ones();
     let stray = if fields >= 64 {
         0
@@ -1109,6 +1125,7 @@ fn check_slots(
     };
 
     let (mut arcs, mut free_arcs, mut used) = (0u64, 0u64, 0u32);
+    let mut on_arcs = vec![false; regular.len()];
     for p in 0..n_slots {
         let c = if l.wide {
             low[p] as u32 | (high[p] as u32) << 8
@@ -1125,6 +1142,7 @@ fn check_slots(
         if owned & (r & stray == 0) & (first < n_ids) & (second < n_weights) {
             used += 1;
             arcs += 1;
+            on_arcs[c as usize] = true;
             continue;
         }
         if r == 0 && c == 0 {
@@ -1147,11 +1165,17 @@ fn check_slots(
                 return Err(bad_slot(path, p, "its arcs are miscounted or out of range"));
             }
             arcs += n;
+            on_arcs[c as usize] = true;
         } else {
             return Err(bad_slot(path, p, "its check or its arc is out of range"));
         }
     }
-    Ok((arcs, free_arcs, used))
+    Ok(Checked {
+        n_arcs: arcs,
+        n_free_arcs: free_arcs,
+        used_slots: used,
+        on_arcs,
+    })
 }
 
 impl Transducer for DhfstAcceptor {

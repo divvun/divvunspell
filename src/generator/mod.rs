@@ -31,7 +31,6 @@
 
 use hashbrown::HashSet;
 use smol_str::SmolStr;
-use unic_segment::Graphemes;
 
 use crate::transducer::Transducer;
 use crate::types::{
@@ -386,12 +385,8 @@ fn try_advance_with_flag<T: Transducer>(
 /// Map a lemma string to a sequence of symbol numbers in the lexicon's
 /// alphabet. Returns `None` if any grapheme is unknown.
 fn tokenise_lemma_in<T: Transducer>(transducer: &T, lemma: &str) -> Option<Vec<SymbolNumber>> {
-    let mut syms = Vec::new();
     let alphabet = transducer.alphabet();
-    for grapheme in Graphemes::new(lemma) {
-        let key = SmolStr::new(grapheme);
-        let sym = alphabet.string_to_symbol().get(&key).copied()?;
-        syms.push(sym);
-    }
-    Some(syms)
+    (alphabet.split_word(lemma).into_iter())
+        .map(|piece| alphabet.string_to_symbol().get(piece).copied())
+        .collect()
 }

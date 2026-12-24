@@ -9,7 +9,7 @@ pub mod dhfst;
 pub mod hfst;
 pub mod thfst;
 
-mod alphabet;
+pub(crate) mod alphabet;
 pub(crate) mod heuristic;
 mod lookup;
 pub(crate) mod symbol_transition;

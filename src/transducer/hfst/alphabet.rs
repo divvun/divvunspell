@@ -210,6 +210,7 @@ impl TransducerAlphabetParser {
             flag_bits: Vec::new(),
             flag_operations: Vec::new(),
             input_symbol_count: None,
+            on_arcs: None,
             longest_input: std::sync::OnceLock::new(),
         };
         alphabet.index_flags();

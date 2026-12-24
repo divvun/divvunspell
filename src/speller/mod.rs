@@ -24,6 +24,7 @@ use crate::tokenizer::case_handling::{
     starts_upper_case, upper_case, upper_first, word_variants,
 };
 use crate::transducer::Transducer;
+use crate::transducer::alphabet::TransducerAlphabet;
 use crate::types::{FlagDiacriticOperation, SymbolNumber, Weight};
 
 pub mod error;
@@ -2031,19 +2032,11 @@ where
         &self.unknown_output_domain
     }
 
+    /// Convert input word to a symbol vector keyed by the **mutator** alphabet,
+    /// a symbol for each one of [`Self::to_input_vec_lexicon`].
     fn to_input_vec(&self, word: &str) -> Vec<SymbolNumber> {
-        let alphabet = self.mutator().alphabet();
-        let string_to_symbol = alphabet.string_to_symbol();
-
         tracing::trace!("to_input_vec: {}", word);
-        Graphemes::new(word)
-            .map(|ch| {
-                string_to_symbol
-                    .get(ch)
-                    .copied()
-                    .unwrap_or_else(|| alphabet.unknown().unwrap_or(SymbolNumber::ZERO))
-            })
-            .collect()
+        self.symbols_in(self.mutator().alphabet(), word)
     }
 
     /// Convert input word to a symbol vector keyed by the **lexicon** alphabet.
@@ -2053,17 +2046,18 @@ where
     /// character that is in the lexicon but not in the error model to UNKNOWN,
     /// causing valid words to be rejected when the two alphabets diverge.
     fn to_input_vec_lexicon(&self, word: &str) -> Vec<SymbolNumber> {
-        let alphabet = self.lexicon().alphabet();
-        let string_to_symbol = alphabet.string_to_symbol();
-
         tracing::trace!("to_input_vec_lexicon: {}", word);
-        Graphemes::new(word)
-            .map(|ch| {
-                string_to_symbol
-                    .get(ch)
-                    .copied()
-                    .unwrap_or_else(|| alphabet.unknown().unwrap_or(SymbolNumber::ZERO))
-            })
+        self.symbols_in(self.lexicon().alphabet(), word)
+    }
+
+    /// The symbols `alphabet` has for the pieces of `word`. The lexicon says
+    /// what the pieces are whichever alphabet they are looked up in, so that
+    /// the search can walk both models over one position in the word.
+    fn symbols_in(&self, alphabet: &TransducerAlphabet, word: &str) -> Vec<SymbolNumber> {
+        let string_to_symbol = alphabet.string_to_symbol();
+        let unknown = alphabet.unknown().unwrap_or(SymbolNumber::ZERO);
+        (self.lexicon().alphabet().split_word(word).into_iter())
+            .map(|piece| string_to_symbol.get(piece).copied().unwrap_or(unknown))
             .collect()
     }
 
@@ -2892,5 +2886,105 @@ mod weight_limit_tests {
         let mut out = vec![sugg("cat", 10.0), sugg("dog", 400.0), sugg("cow", 20000.0)];
         apply_weight_limits(&mut out, &config(Some(10000.0), Some(20.0)), "cat");
         assert_eq!(out.iter().map(|s| s.value()).collect::<Vec<_>>(), ["cat"]);
+    }
+}
+
+#[cfg(test)]
+mod mark_tests {
+    use super::*;
+    use crate::transducer::dhfst::acceptor::DhfstAcceptor;
+    use crate::transducer::dhfst::acceptor_writer::{AcceptorOptions, write_acceptor};
+    use crate::transducer::hfst::HfstTransducer;
+    use crate::transducer::hfst::test_support::{OlState, ol_bytes};
+
+    /// A lexicon of `words`, each the symbols it is spelled with.
+    fn lexicon(symbols: &[&str], words: &[&[&str]]) -> HfstTransducer {
+        let number = |symbol: &str| symbols.iter().position(|s| *s == symbol).unwrap() as u16;
+        let mut states: Vec<OlState> = vec![(None, vec![])];
+        for word in words {
+            let mut state = 0;
+            for symbol in *word {
+                let (next, symbol) = (states.len() as u32, number(symbol));
+                states[state].1.push((symbol, symbol, next, 0.0));
+                states.push((None, vec![]));
+                state = next as usize;
+            }
+            states[state].0 = Some(0.0);
+        }
+        HfstTransducer::from_bytes(&ol_bytes(symbols, &states), "lexicon.hfst").expect("loads")
+    }
+
+    /// An error model that takes away or puts in one symbol.
+    fn error_model(symbols: &[&str]) -> HfstTransducer {
+        let letters = 1..symbols.len() as u16;
+        let same = |state| letters.clone().map(move |x| (x, x, state, 0.0));
+        let edits = (letters.clone()).flat_map(|x| [(x, 0, 1, 5.0), (0, x, 1, 5.0)]);
+        let states = [
+            (Some(0.0), same(0).chain(edits).collect()),
+            (Some(0.0), same(1).collect()),
+        ];
+        HfstTransducer::from_bytes(&ol_bytes(symbols, &states), "errmodel.hfst").expect("loads")
+    }
+
+    /// Lushootseed's `x̌` is a letter and a mark in its lexicon, `é` in this
+    /// one a single symbol, though both are one grapheme cluster.
+    fn speller(errmodel_symbols: &[&str]) -> Arc<HfstSpeller<HfstTransducer, HfstTransducer>> {
+        let symbols = ["@_EPSILON_SYMBOL_@", "x", "\u{30c}", "u", "e\u{301}"];
+        let words: [&[&str]; 2] = [&["x", "\u{30c}", "u"], &["e\u{301}", "u"]];
+        HfstSpeller::new(error_model(errmodel_symbols), lexicon(&symbols, &words))
+    }
+
+    const EDITED: [&str; 5] = ["@_EPSILON_SYMBOL_@", "x", "\u{30c}", "u", "e\u{301}"];
+
+    fn accepts(speller: &Arc<HfstSpeller<HfstTransducer, HfstTransducer>>, word: &str) -> bool {
+        speller.clone().is_correct(word)
+    }
+
+    #[test]
+    fn a_mark_of_its_own_in_the_lexicon_is_read_from_the_word() {
+        let speller = speller(&EDITED);
+        for word in ["x\u{30c}u", "X\u{30c}u", "X\u{30c}U", "e\u{301}u"] {
+            assert!(accepts(&speller, word), "{word}");
+        }
+        // Without the mark, with another one, and with one more.
+        for word in ["xu", "x\u{301}u", "x\u{30c}\u{301}u", "eu"] {
+            assert!(!accepts(&speller, word), "{word}");
+        }
+    }
+
+    /// Evenki's alphabet has a symbol for `а̄` that no arc has, as its rules
+    /// take every one apart. An optimized-lookup header leaves it out of the
+    /// input symbols, and a DHFST file has no such count.
+    #[test]
+    fn a_symbol_on_no_arc_of_a_dhfst_lexicon_is_not_read() {
+        let symbols = ["@_EPSILON_SYMBOL_@", "x", "\u{30c}", "u", "x\u{30c}"];
+        let source = lexicon(&symbols, &[&["x", "\u{30c}", "u"]]);
+        let options = AcceptorOptions {
+            threads: 1,
+            ..AcceptorOptions::default()
+        };
+        let bytes = write_acceptor(&source, &symbols.map(String::from), &options)
+            .expect("it writes")
+            .bytes;
+        let lexicon = DhfstAcceptor::from_bytes(&bytes, "acceptor.dhfst").expect("loads");
+        let speller = HfstSpeller::new(error_model(&symbols), lexicon);
+        assert!(speller.clone().is_correct("x\u{30c}u"));
+        assert!(!speller.is_correct("xu"));
+    }
+
+    #[test]
+    fn a_word_with_marks_of_their_own_gets_suggestions() {
+        let speller = speller(&EDITED);
+        for typed in ["xu", "x\u{30c}uu", "x\u{30c}\u{30c}u", "x\u{30c}"] {
+            let found = speller.clone().suggest(typed);
+            assert_eq!(found[0].value, "x\u{30c}u", "{typed}: {found:?}");
+        }
+    }
+
+    #[test]
+    fn the_lexicon_says_what_a_symbol_is_and_not_the_error_model() {
+        let speller = speller(&["@_EPSILON_SYMBOL_@", "x\u{30c}", "u", "e\u{301}"]);
+        assert!(accepts(&speller, "x\u{30c}u"));
+        assert!(accepts(&speller, "e\u{301}u"));
     }
 }

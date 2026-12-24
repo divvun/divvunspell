@@ -3,6 +3,7 @@ use std::sync::OnceLock;
 use hashbrown::HashMap;
 use serde::{Deserialize, Serialize};
 use smol_str::SmolStr;
+use unic_segment::Graphemes;
 
 use crate::transducer::Transducer;
 use crate::types::{FlagDiacriticOperation, OperationsMap, SymbolNumber};
@@ -29,6 +30,11 @@ pub struct TransducerAlphabet {
     /// alphabet does not.
     #[serde(skip)]
     pub(crate) input_symbol_count: Option<SymbolNumber>,
+    /// Whether each symbol is on an arc, where the loader finds out: a DHFST
+    /// lexicon's does. An alphabet can hold symbols that no arc has, such as
+    /// a letter with its mark which the lexicon's rules took apart.
+    #[serde(skip)]
+    pub(crate) on_arcs: Option<Vec<bool>>,
     /// The length in bytes of the longest symbol
     /// [`longest_input_symbol`](Self::longest_input_symbol) can match, found
     /// on first use. It counts only symbols numbered below
@@ -109,10 +115,11 @@ impl TransducerAlphabet {
 
     /// Whether input text may be read as `symbol`: a regular symbol of the
     /// transducer's own, on its input side where the file says which those
-    /// are, and not a flag diacritic.
+    /// are, on an arc where the loader knows, and not a flag diacritic.
     fn is_input_symbol(&self, symbol: SymbolNumber) -> bool {
         symbol < self.initial_symbol_count
             && self.input_symbol_count.is_none_or(|count| symbol < count)
+            && (self.on_arcs.as_ref()).is_none_or(|on| on.get(symbol.0 as usize) == Some(&true))
             && !self.is_flag(symbol)
     }
 
@@ -137,6 +144,31 @@ impl TransducerAlphabet {
                     .filter(|symbol| self.is_input_symbol(*symbol))
                     .map(|symbol| (symbol, len))
             })
+    }
+
+    /// Cut `word` into the pieces a speller reads as one symbol each: its
+    /// grapheme clusters, and where this alphabet has no symbol for a cluster
+    /// but has them for all its parts, those parts. Most lexicons spell
+    /// `x\u{30c}` with one symbol, but one whose rules take letters apart, as
+    /// Lushootseed's do, has a symbol for the letter and one for the mark.
+    ///
+    /// A cluster that is neither stays whole, as one unknown symbol.
+    pub(crate) fn split_word<'w>(&self, word: &'w str) -> Vec<&'w str> {
+        let mut pieces = Vec::with_capacity(word.len());
+        for cluster in Graphemes::new(word) {
+            let start = pieces.len();
+            let mut rest = cluster;
+            while let Some((_, len)) = self.longest_input_symbol(rest) {
+                let (piece, after) = rest.split_at(len);
+                pieces.push(piece);
+                rest = after;
+            }
+            if !rest.is_empty() {
+                pieces.truncate(start);
+                pieces.push(cluster);
+            }
+        }
+        pieces
     }
 
     #[inline(always)]

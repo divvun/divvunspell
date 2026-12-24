@@ -338,8 +338,8 @@ impl Lookup {
     /// reaches text that no input symbol matches and the transducer has no
     /// unknown symbol to read it as.
     ///
-    /// The speller reads its input differently, one grapheme cluster per
-    /// symbol (`to_input_vec_lexicon`), and is meant to: lookup reads as
+    /// The speller reads its input differently, no symbol longer than a
+    /// grapheme cluster (`split_word`), and is meant to: lookup reads as
     /// `hfst-optimized-lookup` does so that a generator's multi-character
     /// tags are read, and its results are that tool's.
     ///

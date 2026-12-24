@@ -107,8 +107,9 @@ The word is read as `hfst-optimized-lookup` reads it, by longest match over
 the transducer's input symbols, so a generator's tags such as `+N` are read
 whole; text no symbol matches is read a grapheme cluster at a time as
 `@_UNKNOWN_SYMBOL_@` where the transducer has one. (The speller reads its
-input one grapheme cluster per symbol.) A `transducer::Lookup` keeps its
-tables from one word to the next.
+input one grapheme cluster per symbol, or as the symbols of the cluster's
+parts where the lexicon has none for the whole.) A `transducer::Lookup` keeps
+its tables from one word to the next.
 
 ### From JavaScript
 
