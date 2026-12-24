@@ -25,8 +25,9 @@ use crate::tokenizer::case_handling::{
 };
 use crate::transducer::Transducer;
 use crate::transducer::reading::Reading;
+use crate::transducer::tree_node::Texts;
 use crate::types::{FlagDiacriticOperation, SymbolNumber, Weight};
-use crate::util::normal::nfc;
+use crate::util::normal::{nfc, nfd};
 
 pub mod error;
 pub mod suggestion;
@@ -48,14 +49,12 @@ fn as_typed(suggestion: &str, typed: &str) -> SmolStr {
     if nfc(typed) == suggestion {
         return typed.into();
     }
-    let typed: Vec<_> = Graphemes::new(typed)
-        .map(|letter| (nfc(letter), letter))
-        .collect();
+    let mut as_is = HashMap::new();
+    for letter in Graphemes::new(typed) {
+        as_is.entry(nfc(letter)).or_insert(letter);
+    }
     Graphemes::new(suggestion)
-        .map(|letter| {
-            (typed.iter().find(|(composed, _)| composed == letter))
-                .map_or(letter, |(_, as_is)| as_is)
-        })
+        .map(|letter| as_is.get(letter).copied().unwrap_or(letter))
         .collect()
 }
 
@@ -1366,8 +1365,7 @@ where
             OutputMode::WithoutTags,
         );
 
-        let analyses = worker.analyze();
-        analyses.first().map(|s| s.weight()).unwrap_or(Weight(0.0))
+        worker.accepting_weight().unwrap_or(Weight(0.0))
     }
 
     fn analyze_output_with_config(
@@ -1523,6 +1521,8 @@ where
     alphabet_translator: Vec<SymbolNumber>,
     /// The error model's symbol for each lexicon symbol.
     mutator_of: Vec<SymbolNumber>,
+    /// What each lexicon symbol writes.
+    texts: Texts,
     unknown_output_domain: Vec<SymbolNumber>,
     /// The upper-case counterpart of each lexicon symbol that is a lower-case
     /// letter, where the lexicon has one.
@@ -1582,6 +1582,9 @@ where
         let mutator_of = (lexicon.alphabet().key_table().iter())
             .map(|text| own.string_to_symbol().get(text).copied().unwrap_or(unknown))
             .collect();
+        let texts = (lexicon.alphabet().key_table().iter())
+            .map(|text| nfd(text).into())
+            .collect();
         let operations = lexicon.alphabet().operations();
         let mut flag_operations = vec![
             None;
@@ -1600,6 +1603,7 @@ where
             lexicon,
             alphabet_translator,
             mutator_of,
+            texts,
             unknown_output_domain,
             upper_of,
             lower_of,
@@ -1668,7 +1672,7 @@ where
                 scratch.reset(flag_width);
                 scratch
             }
-            None => worker::SearchScratch::new(flag_width),
+            None => worker::SearchScratch::new(flag_width, self.texts.clone()),
         }
     }
 
@@ -3219,12 +3223,79 @@ mod mark_tests {
         assert!(speller.generate("nий").is_empty());
     }
 
+    /// A lexicon of every word that `symbols`, but for epsilon, spell, and of
+    /// no word with `last` anywhere but at its end.
+    fn any_word_of(symbols: &[&str], last: &str) -> HfstTransducer {
+        let arcs = (1..symbols.len() as u16)
+            .map(|x| (x, x, u32::from(symbols[x as usize] == last), 0.0))
+            .collect();
+        let states: [OlState; 2] = [(Some(0.0), arcs), (Some(0.0), vec![])];
+        HfstTransducer::from_bytes(&ol_bytes(symbols, &states), "lexicon.hfst").expect("loads")
+    }
+
+    /// The marks are symbols alone, in twos, and on the letter, so there are
+    /// more ways to spell a pile of them than anyone can count.
     #[test]
-    fn a_letter_under_a_pile_of_marks_is_read_in_no_time() {
-        let marks: String = ["\u{304}", "\u{32d}", "\u{30c}"].concat().repeat(40);
-        for word in [format!("nи{marks}й"), marks] {
-            assert!(!accepts(&mixed(), &format!("a{word}")));
+    fn a_letter_under_a_pile_of_marks_takes_no_time() {
+        let symbols = [
+            EPSILON,
+            "o",
+            "\u{f5}",
+            "\u{303}",
+            "\u{304}",
+            "\u{32d}",
+            "\u{303}\u{303}",
+            "\u{303}\u{304}",
+            "\u{32d}\u{303}",
+            "z",
+        ];
+        for lexicon in [
+            any_word_of(&symbols, "z"),
+            lexicon(&symbols, &[&["o", "z"]]),
+        ] {
+            let speller = HfstSpeller::new(error_model(&symbols), lexicon);
+            for marks in [100, 10_000] {
+                for pile in ["\u{303}", "\u{303}\u{304}\u{32d}"] {
+                    let word = format!("o{}zo", pile.repeat(marks));
+                    assert!(!accepts(&speller, &word));
+                    let _ = speller.clone().suggest(&word);
+                }
+            }
         }
+    }
+
+    /// Each letter has two spellings, and the lexicon takes any letter after
+    /// any: a way through it for every choice of them, all of one word.
+    #[test]
+    fn a_long_word_of_letters_with_two_spellings_takes_no_time() {
+        let symbols = [
+            EPSILON, "o\u{303}", "\u{f5}", "o", "\u{303}", "n", "g", "ng", "z",
+        ];
+        let speller = HfstSpeller::new(error_model(&symbols), any_word_of(&symbols, "z"));
+        for letter in ["\u{f5}", "ng"] {
+            let word = letter.repeat(3000);
+            assert!(accepts(&speller, &word));
+            assert!(!accepts(&speller, &format!("{word}zn")));
+            assert_eq!(speller.clone().analyze_input(&word).len(), 1);
+            // The search tries an edit at every letter, so its time grows with
+            // the square of a word's length in any lexicon like this.
+            let word = letter.repeat(200);
+            let found = speller.clone().suggest(&word);
+            assert_eq!(found[0].value, word);
+            let found = speller.clone().suggest(&format!("{word}zn"));
+            let right = format!("{word}z");
+            assert!(found.iter().any(|s| s.value == right), "{found:?}");
+        }
+    }
+
+    /// The lexicon has as many ways to capitalise a word as there are choices
+    /// of its letters.
+    #[test]
+    fn a_long_word_that_any_letter_can_be_a_capital_in_takes_no_time() {
+        let symbols = [EPSILON, "a", "A", "z"];
+        let speller = HfstSpeller::new(error_model(&symbols), any_word_of(&symbols, "z"));
+        let word = "a".repeat(200);
+        assert_eq!(speller.suggest(&word)[0].value, word);
     }
 
     #[test]

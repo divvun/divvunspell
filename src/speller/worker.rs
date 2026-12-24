@@ -9,7 +9,7 @@ use super::{HfstSpeller, OutputMode, SpellerConfig};
 use crate::speller::suggestion::{Suggestion, WeightDetails};
 use crate::transducer::reading::{Reading, Step};
 use crate::transducer::symbol_transition::SymbolTransition;
-use crate::transducer::tree_node::{NodeTables, TreeNode};
+use crate::transducer::tree_node::{NodeTables, Texts, TreeNode};
 use crate::transducer::{ArcGroup, SymbolSet, Transducer};
 use crate::types::{InputIndex, SymbolNumber, TransitionTableIndex, Weight};
 use crate::util::normal::nfc;
@@ -113,9 +113,9 @@ impl std::fmt::Debug for SearchScratch {
 }
 
 impl SearchScratch {
-    pub(crate) fn new(flag_width: usize) -> SearchScratch {
+    pub(crate) fn new(flag_width: usize, texts: Texts) -> SearchScratch {
         SearchScratch {
-            tables: NodeTables::new(flag_width),
+            tables: NodeTables::new(flag_width, texts),
             queue: BinaryHeap::with_capacity(256),
             parked: Parked::new(),
             children: Vec::with_capacity(256),
@@ -225,6 +225,16 @@ enum SearchStop {
     /// is expected to.
     HardCap,
 }
+
+/// How many steps a walk of the lexicon alone takes before it keeps track of
+/// where it has been. Nearly every word is done sooner, and a lexicon that
+/// reads a long word in two ways at every letter would never be.
+const UNTRACKED_STEPS: usize = 1_000;
+
+/// How many steps a walk of the lexicon alone takes to find all there is. The
+/// words of 159 lexicons need 3,000 at most, but a long one can have more
+/// analyses, or more ways to capitalise it, than there is room for.
+const WALK_CAP: usize = 100_000;
 
 /// Backstop against a search that would otherwise run without end.
 ///
@@ -1335,14 +1345,21 @@ where
     pub(crate) fn is_correct(&self) -> bool {
         tracing::trace!("is_correct");
         // let max_weight = speller_max_weight(&self.config);
-        let tables = NodeTables::new(self.state_size());
+        let tables = NodeTables::new(self.state_size(), Texts::default());
         let mut nodes = speller_start_node();
+        let mut steps = 0;
+        let mut closed = Closed::new();
         tracing::trace!("beginning is_correct {:?}?", self.input);
         while let Some(next_node) = nodes.pop() {
             if self.input.is_end(next_node.input_state)
                 && self.speller.lexicon().is_final(next_node.lexicon_state)
             {
                 return true;
+            }
+
+            steps += 1;
+            if steps > UNTRACKED_STEPS && !closed.admit(&next_node.unweighed()) {
+                continue;
             }
 
             self.lexicon_epsilons(&tables, Weight::INFINITE, &next_node, &mut nodes);
@@ -1352,38 +1369,55 @@ where
         false
     }
 
-    /// The cheapest lexicon-only path that accepts the whole input.
-    ///
-    /// [`is_correct`](Self::is_correct) with the weight kept, and without
-    /// [`analyze`](Self::analyze)'s output forms. A rejection costs the same as
-    /// `is_correct`, since either way the walk has to be exhausted to know.
-    pub(crate) fn accepting_weight(&self) -> Option<Weight> {
-        tracing::trace!("accepting_weight");
-        let tables = NodeTables::new(self.state_size());
+    /// Walk the lexicon alone, the cheapest way first, and hand `found` every
+    /// way to read the whole input and its weight: the cheapest one to each
+    /// place it can end in for each string it writes in `tables`. `caseless`
+    /// takes the letters of the input in either case.
+    fn walk(&self, tables: &NodeTables, caseless: bool, mut found: impl FnMut(&TreeNode, Weight)) {
+        let lexicon = self.speller.lexicon();
+        let mut closed = Closed::new();
+        let mut parked = Parked::new();
+        let mut queue = BinaryHeap::new();
         let mut nodes = speller_start_node();
-        let mut best: Option<Weight> = None;
 
-        while let Some(next_node) = nodes.pop() {
-            if self.input.is_end(next_node.input_state)
-                && self.speller.lexicon().is_final(next_node.lexicon_state)
-            {
-                let weight = next_node.weight()
-                    + self
-                        .speller
-                        .lexicon()
-                        .final_weight(next_node.lexicon_state)
-                        .expect("a final lexicon state has a final weight");
-
-                best = match best {
-                    Some(best) if best <= weight => Some(best),
-                    _ => Some(weight),
-                };
+        for _ in 0..WALK_CAP {
+            queue.extend(nodes.drain(..).map(|node| {
+                let estimate = node.weight();
+                parked.park(OrderedNode { estimate, node })
+            }));
+            let Some(node) = queue.pop().and_then(|entry| parked.take(entry.slot)) else {
+                return;
+            };
+            if !closed.admit(&node) {
+                continue;
             }
 
-            self.lexicon_epsilons(&tables, Weight::INFINITE, &next_node, &mut nodes);
-            self.lexicon_consume(&tables, Weight::INFINITE, &next_node, &mut nodes);
-        }
+            if self.input.is_end(node.input_state) && lexicon.is_final(node.lexicon_state) {
+                let last = lexicon.final_weight(node.lexicon_state);
+                found(
+                    &node,
+                    node.weight() + last.expect("a final lexicon state has a final weight"),
+                );
+            }
 
+            self.lexicon_epsilons(tables, Weight::INFINITE, &node, &mut nodes);
+            if caseless {
+                self.lexicon_consume_caseless(tables, &node, &mut nodes);
+            } else {
+                self.lexicon_consume(tables, Weight::INFINITE, &node, &mut nodes);
+            }
+        }
+        tracing::debug!(word = %self.word(), "a walk of the lexicon stopped before its end");
+    }
+
+    /// The cheapest lexicon-only path that accepts the whole input.
+    pub(crate) fn accepting_weight(&self) -> Option<Weight> {
+        tracing::trace!("accepting_weight");
+        let mut best: Option<Weight> = None;
+        let tables = NodeTables::new(self.state_size(), Texts::default());
+        self.walk(&tables, false, |_, weight| {
+            best = Some(best.map_or(weight, |best| best.min(weight)));
+        });
         best
     }
 
@@ -1391,36 +1425,13 @@ where
     /// the other case, composed, with the cheapest weight of each, in the
     /// lexicon's own case.
     pub(crate) fn caseless_forms(&self) -> Vec<(SmolStr, Weight)> {
-        let tables = NodeTables::new(self.state_size());
-        let mut nodes = speller_start_node();
         let mut forms: HashMap<SmolStr, Weight> = HashMap::new();
-
-        while let Some(next_node) = nodes.pop() {
-            if self.input.is_end(next_node.input_state)
-                && self.speller.lexicon().is_final(next_node.lexicon_state)
-            {
-                let form = self
-                    .speller
-                    .lexicon()
-                    .alphabet()
-                    .string_from_symbols(&tables.symbols(next_node.string));
-                let form = SmolStr::from(nfc(&form));
-                let weight = next_node.weight()
-                    + self
-                        .speller
-                        .lexicon()
-                        .final_weight(next_node.lexicon_state)
-                        .expect("a final lexicon state has a final weight");
-                let best = forms.entry(form).or_insert(weight);
-                if *best > weight {
-                    *best = weight;
-                }
-            }
-
-            self.lexicon_epsilons(&tables, Weight::INFINITE, &next_node, &mut nodes);
-            self.lexicon_consume_caseless(&tables, &next_node, &mut nodes);
-        }
-
+        let tables = NodeTables::new(self.state_size(), self.speller.texts.clone());
+        self.walk(&tables, true, |node, weight| {
+            let form = SmolStr::from(nfc(&tables.text(node.string)));
+            let best = forms.entry(form).or_insert(weight);
+            *best = weight.min(*best);
+        });
         forms.into_iter().collect()
     }
 
@@ -1456,34 +1467,13 @@ where
     }
 
     pub(crate) fn analyze(&self) -> Vec<Suggestion> {
-        tracing::trace!("Beginning analyze");
-        let tables = NodeTables::new(self.state_size());
-        let mut nodes = speller_start_node();
         tracing::trace!("beginning analyze {:?}", self.input);
-        let mut lookups = HashMap::new();
-        while let Some(next_node) = nodes.pop() {
-            if self.input.is_end(next_node.input_state)
-                && self.speller.lexicon().is_final(next_node.lexicon_state)
-            {
-                let string = self
-                    .speller
-                    .lexicon()
-                    .alphabet()
-                    .string_from_symbols(&tables.symbols(next_node.string));
-                let weight = next_node.weight()
-                    + self
-                        .speller
-                        .lexicon()
-                        .final_weight(next_node.lexicon_state)
-                        .unwrap();
-                let entry = lookups.entry(string).or_insert(weight);
-                if *entry > weight {
-                    *entry = weight;
-                }
-            }
-            self.lexicon_epsilons(&tables, Weight::INFINITE, &next_node, &mut nodes);
-            self.lexicon_consume(&tables, Weight::INFINITE, &next_node, &mut nodes);
-        }
+        let mut lookups: HashMap<SmolStr, Weight> = HashMap::new();
+        let tables = NodeTables::new(self.state_size(), self.speller.texts.clone());
+        self.walk(&tables, false, |node, weight| {
+            let best = (lookups.entry(nfc(&tables.text(node.string)).into())).or_insert(weight);
+            *best = weight.min(*best);
+        });
         self.generate_sorted_suggestions_basic(&lookups)
     }
 
@@ -1588,7 +1578,7 @@ where
     }
 
     fn search(&self, subsets: Option<&mut MutatorSubsets>) -> Option<Vec<Suggestion>> {
-        let mut scratch = self.speller.take_search_scratch(self.state_size());
+        let mut scratch = (self.speller).take_search_scratch(self.state_size());
         let result = self.search_with(&mut scratch, subsets);
         self.speller.give_search_scratch(scratch);
         result
@@ -1620,12 +1610,11 @@ where
                 .into_iter()
                 .map(|node| parked.park(self.ordered(subsets.as_deref(), node))),
         );
-        // Key on symbol sequences to avoid string_from_symbols in the hot loop.
+        // Key on the strings' numbers to avoid making them in the hot loop.
         // Converted to SmolStr once after the loop.
         // Total weight and the error model's share of it, keyed by output form.
         let mut corrections: HashMap<u32, (Weight, Weight)> = HashMap::new();
         let mut best_weight = Weight::MAX;
-        let alphabet = self.speller.lexicon().alphabet();
         let n_best = self.config.n_best.unwrap_or(usize::MAX);
 
         // Max-heap tracking the n-best POST-REWEIGHT weights of distinct
@@ -1801,7 +1790,7 @@ where
             } else {
                 let final_weight = match &self.reweight_ctx {
                     Some(ctx) => {
-                        let value = alphabet.string_from_symbols(&tables.symbols(next_node.string));
+                        let value = tables.text(next_node.string);
                         weight + ctx.additional_weight_for(&value, mutator_weight, &mut dl_buf)
                     }
                     None => weight,
@@ -1861,71 +1850,28 @@ where
             s.report(&self.word(), queue.len());
         }
 
-        // Convert symbol sequences to strings and build final suggestions. Two
-        // sequences can be one string, in a lexicon that spells a letter in two
-        // ways, and the cheaper is the suggestion.
-        let mut string_corrections: HashMap<SmolStr, (Weight, Weight)> = HashMap::new();
-        for (string, weights) in corrections {
-            let form = alphabet.string_from_symbols(&tables.symbols(string));
-            let form = match self.output_mode {
-                OutputMode::WithoutTags => SmolStr::from(nfc(&form)),
-                OutputMode::WithTags => form,
-            };
-            let best = string_corrections.entry(form).or_insert(weights);
-            if weights.0 < best.0 {
-                *best = weights;
-            }
-        }
+        // Make the strings and build final suggestions.
+        let string_corrections: HashMap<SmolStr, (Weight, Weight)> = (corrections.into_iter())
+            .map(|(string, weights)| (nfc(&tables.text(string)).into(), weights))
+            .collect();
 
         Some(self.generate_sorted_suggestions(&string_corrections))
     }
 
     // Analyze an output form using only the lexicon to get its weight
     fn analyze_output_form(&self, form: &str) -> Weight {
-        let temp_input = self.speller.read(form);
-
-        if temp_input.is_end(InputIndex(0)) {
-            return Weight(0.0);
+        let input = self.speller.read(form);
+        if input.is_end(InputIndex(0)) {
+            return Weight::ZERO;
         }
-
-        // Manually traverse lexicon-only (like analyze() does)
-        let tables = NodeTables::new(self.state_size());
-        let lexicon = self.speller.lexicon();
-        let mut nodes = speller_start_node();
-        let mut best_weight = Weight::MAX;
-
-        // Create a temporary config without verbose mode to avoid infinite recursion
-        let temp_config = SpellerConfig {
-            verbose: false,
-            ..self.config.clone()
-        };
-
-        let temp_worker = SpellerWorker::new(
+        SpellerWorker::new(
             self.speller.clone(),
-            temp_input,
-            &temp_config,
+            input,
+            self.config,
             OutputMode::WithoutTags,
-        );
-
-        while let Some(next_node) = nodes.pop() {
-            if temp_worker.input.is_end(next_node.input_state)
-                && lexicon.is_final(next_node.lexicon_state)
-            {
-                let weight =
-                    next_node.weight() + lexicon.final_weight(next_node.lexicon_state).unwrap();
-                if weight < best_weight {
-                    best_weight = weight;
-                }
-            }
-            temp_worker.lexicon_epsilons(&tables, Weight::INFINITE, &next_node, &mut nodes);
-            temp_worker.lexicon_consume(&tables, Weight::INFINITE, &next_node, &mut nodes);
-        }
-
-        if best_weight == Weight::MAX {
-            Weight(0.0)
-        } else {
-            best_weight
-        }
+        )
+        .accepting_weight()
+        .unwrap_or(Weight::ZERO)
     }
 
     /// Build suggestions, splitting each total into what the lexicon charged

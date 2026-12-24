@@ -16,9 +16,13 @@ use crate::transducer::alphabet::TransducerAlphabet;
 use crate::types::{InputIndex, SymbolNumber};
 use crate::util::normal::nfd;
 
+/// The most characters a grapheme cluster can have to be spelled with several
+/// symbols. No letter has more than five, but text can pile any number of marks
+/// on one, and each multiplies the ways to spell it.
+const SPELLED: usize = 8;
+
 /// How many characters of a grapheme cluster may be spelled in another order
 /// than their canonical one, where Unicode says that it makes no difference.
-/// Text can pile any number of marks on a letter, and each adds to the orders.
 const REORDERED: usize = 4;
 
 /// A symbol that spells the next of a word, and the place after it.
@@ -36,7 +40,7 @@ pub(crate) struct Reading {
     /// A step from each place before the end, if there is one: nothing need
     /// start at the `g` of `ng`. Most words have no others.
     first: Vec<Option<Step>>,
-    /// The other steps, each with the place it is from.
+    /// The other steps, each after the place it is from, in their order.
     others: Vec<(InputIndex, Step)>,
 }
 
@@ -49,7 +53,8 @@ impl Reading {
     /// The steps from `place`: none from the end.
     #[inline(always)]
     pub(crate) fn steps(&self, place: InputIndex) -> impl Iterator<Item = Step> + '_ {
-        let others = self.others.iter().filter(move |(from, _)| *from == place);
+        let start = self.others.partition_point(|(from, _)| *from < place);
+        let others = (self.others[start..].iter()).take_while(move |(from, _)| *from == place);
         (self.first.get(place.0 as usize).copied().flatten())
             .into_iter()
             .chain(others.map(|(_, step)| *step))
@@ -129,7 +134,9 @@ impl Letters {
                 }
             }
 
-            if cluster.chars().skip(1).any(|c| self.parts.contains_key(&c)) {
+            if cluster.chars().nth(SPELLED).is_none()
+                && cluster.chars().skip(1).any(|c| self.parts.contains_key(&c))
+            {
                 self.spell(cluster, &mut Vec::new(), &mut |symbols| {
                     let mut from = here;
                     for (i, &symbol) in symbols.iter().enumerate() {
@@ -154,6 +161,7 @@ impl Letters {
             start += cluster.len();
         }
 
+        others.sort_by_key(|(from, _)| *from);
         Reading { first, others }
     }
 
