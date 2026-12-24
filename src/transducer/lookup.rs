@@ -338,10 +338,10 @@ impl Lookup {
     /// reaches text that no input symbol matches and the transducer has no
     /// unknown symbol to read it as.
     ///
-    /// The speller reads its input differently, no symbol longer than a
-    /// grapheme cluster (`split_word`), and is meant to: lookup reads as
-    /// `hfst-optimized-lookup` does so that a generator's multi-character
-    /// tags are read, and its results are that tool's.
+    /// The speller reads its input so too, but keeps a grapheme cluster it
+    /// does not know whole (`split_word`), which is one letter to correct.
+    /// Lookup reads as `hfst-optimized-lookup` does, and its results are that
+    /// tool's.
     ///
     /// Like that tool, the reading is settled before the walk: where the
     /// longest match leads nowhere and a shorter symbol would have, the word

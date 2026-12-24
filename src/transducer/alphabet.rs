@@ -44,6 +44,18 @@ pub struct TransducerAlphabet {
     pub(crate) longest_input: OnceLock<usize>,
 }
 
+/// Whether a grapheme cluster of `text` ends at byte `at`.
+fn ends_cluster(text: &str, at: usize) -> bool {
+    let mut end = 0;
+    Graphemes::new(text)
+        .map(|cluster| {
+            end += cluster.len();
+            end
+        })
+        .find(|end| *end >= at)
+        == Some(at)
+}
+
 impl TransducerAlphabet {
     #[inline(always)]
     pub fn string_from_symbols(&self, syms: &[SymbolNumber]) -> SmolStr {
@@ -146,27 +158,36 @@ impl TransducerAlphabet {
             })
     }
 
-    /// Cut `word` into the pieces a speller reads as one symbol each: its
-    /// grapheme clusters, and where this alphabet has no symbol for a cluster
-    /// but has them for all its parts, those parts. Most lexicons spell
-    /// `x\u{30c}` with one symbol, but one whose rules take letters apart, as
-    /// Lushootseed's do, has a symbol for the letter and one for the mark.
+    /// Cut `word` into the pieces a speller reads as one symbol each: the
+    /// longest symbols of this alphabet that are whole grapheme clusters, such
+    /// as Yup'ik's `ng`. Where there is none, a cluster is read as its parts if
+    /// this alphabet has a symbol for each: most lexicons spell `x\u{30c}` with
+    /// one, but one whose rules take letters apart, as Lushootseed's do, has a
+    /// symbol for the letter and one for the mark.
     ///
     /// A cluster that is neither stays whole, as one unknown symbol.
     pub(crate) fn split_word<'w>(&self, word: &'w str) -> Vec<&'w str> {
         let mut pieces = Vec::with_capacity(word.len());
-        for cluster in Graphemes::new(word) {
-            let start = pieces.len();
-            let mut rest = cluster;
-            while let Some((_, len)) = self.longest_input_symbol(rest) {
-                let (piece, after) = rest.split_at(len);
-                pieces.push(piece);
-                rest = after;
+        let mut rest = word;
+        while let Some(cluster) = Graphemes::new(rest).next() {
+            let read = self.longest_input_symbol(rest).map_or(0, |(_, len)| len);
+            if read > cluster.len() && ends_cluster(rest, read) {
+                pieces.push(&rest[..read]);
+                rest = &rest[read..];
+                continue;
             }
-            if !rest.is_empty() {
+            let start = pieces.len();
+            let mut left = cluster;
+            while let Some((_, len)) = self.longest_input_symbol(left) {
+                let (piece, after) = left.split_at(len);
+                pieces.push(piece);
+                left = after;
+            }
+            if !left.is_empty() {
                 pieces.truncate(start);
                 pieces.push(cluster);
             }
+            rest = &rest[cluster.len()..];
         }
         pieces
     }

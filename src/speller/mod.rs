@@ -2952,6 +2952,25 @@ mod mark_tests {
         }
     }
 
+    /// Yup'ik's `ng` is one symbol, and so is hfst's Hindi `स्ते`, two clusters
+    /// by the older rules of Unicode that this reads by.
+    #[test]
+    fn a_symbol_of_several_letters_is_read_whole() {
+        let symbols = ["@_EPSILON_SYMBOL_@", "a", "n", "g", "ng", "स्ते"];
+        let words: [&[&str]; 4] = [&["a", "ng"], &["n", "a"], &["g", "a"], &["स्ते"]];
+        let speller = HfstSpeller::new(error_model(&symbols), lexicon(&symbols, &words));
+        for word in ["ang", "Ang", "ANG", "na", "ga", "स्ते"] {
+            assert!(accepts(&speller, word), "{word}");
+        }
+        for word in ["an", "ag", "ng", "ng\u{303}a", "ang\u{303}"] {
+            assert!(!accepts(&speller, word), "{word}");
+        }
+        for typed in ["angg", "aang", "ng"] {
+            let found = speller.clone().suggest(typed);
+            assert_eq!(found[0].value, "ang", "{typed}: {found:?}");
+        }
+    }
+
     /// Evenki's alphabet has a symbol for `а̄` that no arc has, as its rules
     /// take every one apart. An optimized-lookup header leaves it out of the
     /// input symbols, and a DHFST file has no such count.
